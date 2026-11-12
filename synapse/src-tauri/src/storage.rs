@@ -68,6 +68,14 @@ pub fn initialize(connection: &Connection) -> Result<(), String> {
                cost REAL NOT NULL, status TEXT NOT NULL, request_id TEXT
              );
              CREATE INDEX IF NOT EXISTS ai_usage_day ON ai_usage(day);
+             CREATE TABLE IF NOT EXISTS dictations (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL,
+               text TEXT NOT NULL, words INTEGER NOT NULL, polish TEXT NOT NULL DEFAULT 'off'
+             );
+             CREATE TABLE IF NOT EXISTS dictation_days (
+               day TEXT PRIMARY KEY, words INTEGER NOT NULL DEFAULT 0,
+               sessions INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0
+             );
              CREATE INDEX IF NOT EXISTS clipboard_copied_idx ON clipboard_items(copied_at DESC);",
         )
         .map_err(|error| error.to_string())

@@ -42,8 +42,19 @@ export interface ClipboardSettings {
   max_storage_mb: number;
 }
 
+/** What happens to a transcript between recognition and the paste. */
+export interface DictationSettings {
+  remove_fillers: boolean;
+  spoken_commands: boolean;
+  polish: "off" | "clean" | "email" | "message" | "notes";
+  replacements: { from: string; to: string }[];
+  save_history: boolean;
+  hold_to_talk: boolean;
+}
+
 export interface Settings {
   ai: AiSettings;
+  dictation: DictationSettings;
   tts: TtsSettings;
   voice: VoiceSettings;
   clipboard: ClipboardSettings;

@@ -19,6 +19,61 @@
 .set-usage-chart {
   padding: var(--sy-5);
 }
+.set-dict-totals {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--sy-3);
+  margin-block: var(--sy-5) var(--sy-3);
+}
+.set-dict-totals .set-card {
+  gap: var(--sy-2);
+  padding: var(--sy-5);
+}
+.set-dict-totals strong {
+  font-family: var(--sy-font-display);
+  font-size: var(--sy-fs-xl);
+  font-weight: var(--sy-fw-semi);
+  letter-spacing: var(--sy-track-tight);
+  line-height: var(--sy-lh-tight);
+  font-variant-numeric: tabular-nums;
+}
+.set-dict-entry {
+  align-items: flex-start;
+}
+.set-dict-entry > .set-label {
+  flex: 0 0 30%;
+  overflow-wrap: anywhere;
+}
+.set-dict-text {
+  color: var(--sy-text);
+  font-size: var(--sy-fs-ui);
+  line-height: var(--sy-lh-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
+}
+.set-dict-entry > .set-dict-text {
+  color: var(--sy-text-dim);
+}
+.set-dict-form .set-input {
+  flex: 1;
+  width: auto;
+}
+.set-dict-form textarea.set-input {
+  flex: 2;
+  resize: vertical;
+}
+@media (max-width: 760px) {
+  .set-dict-totals {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .set-dict-form {
+    flex-wrap: wrap;
+  }
+}
 .set-usage-chart .set-actions {
   justify-content: space-between;
 }

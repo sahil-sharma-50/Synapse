@@ -12,6 +12,14 @@ const PROVIDERS: Provider[] = ["anthropic", "openai", "openrouter"];
 
 function settings(overrides: Partial<Settings["ai"]> = {}): Settings {
   return {
+    dictation: {
+      remove_fillers: true,
+      spoken_commands: true,
+      polish: "off",
+      replacements: [],
+      save_history: true,
+      hold_to_talk: false,
+    },
     ai: {
       custom_greetings: "",
       speak_replies: true,

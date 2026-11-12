@@ -22,6 +22,70 @@ pub struct Settings {
     pub shortcuts: ShortcutSettings,
     #[serde(default)]
     pub appearance: AppearanceSettings,
+    #[serde(default)]
+    pub dictation: DictationSettings,
+}
+
+/// What happens to a transcript between the recogniser and the paste. Separate
+/// from `VoiceSettings`, which is about capturing audio (and is `Copy`; this
+/// owns a list).
+#[derive(Serialize, Deserialize, Clone)]
+pub struct DictationSettings {
+    #[serde(default = "default_true")]
+    pub remove_fillers: bool,
+    #[serde(default = "default_true")]
+    pub spoken_commands: bool,
+    /// One of `polish::STYLES`. "off" keeps dictation fully offline.
+    #[serde(default = "default_polish")]
+    pub polish: String,
+    #[serde(default)]
+    pub replacements: Vec<crate::dictation_text::Replacement>,
+    /// Off stops transcripts being stored. Word counts are still kept.
+    #[serde(default = "default_true")]
+    pub save_history: bool,
+    /// Off by default: releasing the shortcut ending a recording is a change
+    /// to how the existing shortcut behaves, so people opt in.
+    #[serde(default)]
+    pub hold_to_talk: bool,
+}
+
+fn default_polish() -> String {
+    "off".into()
+}
+
+impl Default for DictationSettings {
+    fn default() -> Self {
+        Self {
+            remove_fillers: true,
+            spoken_commands: true,
+            polish: default_polish(),
+            replacements: Vec::new(),
+            save_history: true,
+            hold_to_talk: false,
+        }
+    }
+}
+
+impl DictationSettings {
+    fn check(&self) -> Result<(), String> {
+        use crate::dictation_text::{MAX_FROM_CHARS, MAX_REPLACEMENTS, MAX_TO_CHARS};
+        if !crate::polish::is_style(&self.polish) {
+            return Err("Choose a supported polish style.".into());
+        }
+        if self.replacements.len() > MAX_REPLACEMENTS {
+            return Err(format!("Keep the dictionary within {MAX_REPLACEMENTS} entries."));
+        }
+        if self
+            .replacements
+            .iter()
+            .any(|entry| entry.from.chars().count() > MAX_FROM_CHARS || entry.to.chars().count() > MAX_TO_CHARS)
+        {
+            return Err(format!(
+                "Keep each spoken phrase within {MAX_FROM_CHARS} characters and its text within {MAX_TO_CHARS}."
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Every field carries a `serde` default. Sub-projects B, C and D each add
@@ -371,6 +435,9 @@ fn normalize(settings: &mut Settings) {
     if crate::ai::Provider::from_str(&settings.ai.provider).is_err() {
         settings.ai.provider = default_provider();
     }
+    if settings.dictation.check().is_err() {
+        settings.dictation = DictationSettings::default();
+    }
     settings.voice.silence_ms = settings.voice.silence_ms.clamp(300, 3000);
     settings.voice.speech_threshold = settings.voice.speech_threshold.clamp(0.005, 0.05);
     if settings.shortcuts.parsed().is_err() {
@@ -392,6 +459,7 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
         return Err("Choose a supported accent and at least one tool alongside Settings.".into());
     }
     settings.shortcuts.parsed()?;
+    settings.dictation.check()?;
     if !(300..=3000).contains(&settings.voice.silence_ms) || !(0.005..=0.05).contains(&settings.voice.speech_threshold)
     {
         return Err("Dictation timing or microphone sensitivity is out of range.".into());
@@ -626,6 +694,34 @@ mod tests {
 
         let reloaded = load(&path);
         assert_eq!(reloaded.tts.voice, "giovanni", "persists across a reload");
+    }
+
+    #[test]
+    fn dictation_defaults_stay_offline_and_reject_unusable_values() {
+        let path = temp_dir("dictation").join("settings.json");
+
+        let mut settings = load(&path);
+        assert_eq!(
+            settings.dictation.polish, "off",
+            "nothing leaves the machine by default"
+        );
+        assert!(settings.dictation.remove_fillers && settings.dictation.save_history);
+        assert!(!settings.dictation.hold_to_talk);
+
+        settings.dictation.polish = "email".into();
+        settings.dictation.replacements = vec![crate::dictation_text::Replacement {
+            from: "sinapse".into(),
+            to: "Synapse".into(),
+        }];
+        save(&path, &settings).expect("save settings");
+        let reloaded = load(&path);
+        assert_eq!(reloaded.dictation.polish, "email");
+        assert_eq!(reloaded.dictation.replacements.len(), 1);
+
+        settings.dictation.polish = "shouting".into();
+        assert!(save(&path, &settings).is_err(), "unknown style is refused on save");
+        std::fs::write(&path, r#"{"dictation":{"polish":"shouting"}}"#).unwrap();
+        assert_eq!(load(&path).dictation.polish, "off", "and folded to the default on load");
     }
 
     #[test]

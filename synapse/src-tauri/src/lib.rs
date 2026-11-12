@@ -11,11 +11,14 @@ mod desktop;
 mod desktop_commands;
 #[cfg(target_os = "windows")]
 mod desktop_files;
+mod dictation_history;
+mod dictation_text;
 mod hybrid;
 mod ids;
 mod inject;
 mod model_download;
 mod notes;
+mod polish;
 mod screenshot;
 mod sentences;
 mod settings;
@@ -933,7 +936,10 @@ fn spawn_recording(app: tauri::AppHandle) {
 
         let voice = voice_settings(&app);
         let tick_app = app.clone();
+        let spoken_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let spoken = spoken_ms.clone();
         let on_tick = move |t: asr::Tick| {
+            spoken.store(t.elapsed_ms, std::sync::atomic::Ordering::Relaxed);
             let _ = tick_app.emit(
                 "dictation-tick",
                 DictationTick {
@@ -946,10 +952,50 @@ fn spawn_recording(app: tauri::AppHandle) {
 
         match asr::record_and_transcribe(voice, on_tick, || false) {
             Ok(text) if !text.trim().is_empty() => {
-                println!("[synapse] dictation: transcribed \"{text}\"");
+                println!("[synapse] dictation: transcribed {} characters", text.chars().count());
+                let dictation = settings_path(&app)
+                    .map(|path| settings::load(&path).dictation)
+                    .unwrap_or_default();
+                let cleaned = dictation_text::clean(
+                    &text,
+                    &dictation_text::Rules {
+                        remove_fillers: dictation.remove_fillers,
+                        spoken_commands: dictation.spoken_commands,
+                        replacements: &dictation.replacements,
+                    },
+                );
+                if cleaned.is_empty() {
+                    return fail("only heard a pause - try again".into());
+                }
+                let (output, polish) = match polish_dictation(&app, &dictation.polish, &cleaned) {
+                    Some(polished) => (polished, dictation.polish.as_str()),
+                    None => (cleaned, "off"),
+                };
                 hide_overlay(&app);
-                if let Err(e) = inject::paste_text(&app, &text) {
+                if let Err(e) = inject::paste_text(&app, &output) {
                     eprintln!("[synapse] paste failed: {e}");
+                }
+                // Recorded even when the paste failed: recovering a transcript
+                // that never reached its window is what the history is for.
+                let saved = storage::app_path(&app)
+                    .and_then(|path| storage::open(&path))
+                    .and_then(|db| {
+                        dictation_history::record(
+                            &db,
+                            &dictation_history::Record {
+                                text: &output,
+                                words: dictation_text::count_words(&output),
+                                duration_ms: spoken_ms.load(std::sync::atomic::Ordering::Relaxed),
+                                polish,
+                                keep_text: dictation.save_history,
+                            },
+                        )
+                    });
+                match saved {
+                    Ok(()) => {
+                        let _ = app.emit("dictation-recorded", ());
+                    }
+                    Err(e) => eprintln!("[synapse] dictation history not saved: {e}"),
                 }
             }
             Ok(_) => fail("didn't catch anything - try speaking a bit louder".into()),
@@ -958,9 +1004,62 @@ fn spawn_recording(app: tauri::AppHandle) {
     });
 }
 
+/// Runs the optional AI polish. `None` means "paste what you already have":
+/// polish is off, no key is saved, the budget is spent, the provider failed or
+/// timed out, or its answer did not look like the same text. Dictation must
+/// never be lost to an optional step, so every failure lands here.
+fn polish_dictation(app: &tauri::AppHandle, style: &str, transcript: &str) -> Option<String> {
+    let prompt = polish::prompt(style, transcript)?;
+    let ai = settings::load(&settings_path(app).ok()?).ai;
+    let provider = ai::Provider::from_str(&ai.provider).ok()?;
+    if !ai::has_api_key(provider) {
+        return None;
+    }
+    let _ = app.emit("dictation-polishing", ());
+    let reply = ai::complete(
+        app,
+        provider,
+        ai.model_for(provider),
+        &prompt,
+        std::time::Duration::from_secs(20),
+    );
+    match reply {
+        Ok(reply) => polish::accept(transcript, &reply),
+        Err(e) => {
+            eprintln!("[synapse] dictation polish skipped: {e}");
+            None
+        }
+    }
+}
+
 #[tauri::command]
 fn stop_dictation() {
     asr::request_stop();
+}
+
+#[derive(serde::Serialize)]
+struct DictationOverview {
+    stats: dictation_history::Stats,
+    entries: Vec<dictation_history::Entry>,
+}
+
+#[tauri::command]
+fn get_dictation_overview(app: tauri::AppHandle) -> Result<DictationOverview, String> {
+    let db = storage::open(&storage::app_path(&app)?)?;
+    Ok(DictationOverview {
+        stats: dictation_history::stats(&db)?,
+        entries: dictation_history::list(&db)?,
+    })
+}
+
+#[tauri::command]
+fn delete_dictation(app: tauri::AppHandle, id: i64) -> Result<(), String> {
+    dictation_history::delete(&storage::open(&storage::app_path(&app)?)?, id)
+}
+
+#[tauri::command]
+fn clear_dictation_history(app: tauri::AppHandle) -> Result<(), String> {
+    dictation_history::clear(&storage::open(&storage::app_path(&app)?)?)
 }
 
 /// Broadcasts `settings-changed` (even though settings.json itself didn't
@@ -1049,7 +1148,24 @@ fn register_shortcuts(app: &tauri::AppHandle, shortcuts: &settings::ShortcutSett
     for (shortcut, action) in shortcuts.parsed()? {
         let label = action.clone();
         if let Err(error) = app.global_shortcut().on_shortcut(shortcut, move |app, _, event| {
-            if event.state() != ShortcutState::Pressed || SHORTCUT_RECORDING.load(std::sync::atomic::Ordering::SeqCst) {
+            if SHORTCUT_RECORDING.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            if action == "stt" {
+                // Hold-to-talk: a quick tap still starts a recording that runs
+                // until Enter, so the release only ends one the user held.
+                use std::sync::atomic::{AtomicI64, Ordering};
+                static PRESSED_AT: AtomicI64 = AtomicI64::new(0);
+                const HOLD_MS: i64 = 450;
+                if event.state() == ShortcutState::Pressed {
+                    PRESSED_AT.store(ids::now_ms(), Ordering::SeqCst);
+                } else if ids::now_ms() - PRESSED_AT.load(Ordering::SeqCst) >= HOLD_MS
+                    && settings_path(app).is_ok_and(|path| settings::load(&path).dictation.hold_to_talk)
+                {
+                    asr::request_stop();
+                }
+            }
+            if event.state() != ShortcutState::Pressed {
                 return;
             }
             match action.as_str() {
@@ -2025,6 +2141,9 @@ pub fn run() {
             reveal_path,
             start_dictation,
             stop_dictation,
+            get_dictation_overview,
+            delete_dictation,
+            clear_dictation_history,
             list_notes,
             get_note,
             create_note,

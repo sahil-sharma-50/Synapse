@@ -12,6 +12,7 @@ import AiUsage from "./settings/AiUsage";
 import ClipboardSection from "./settings/ClipboardSection";
 import {
   ChatIcon,
+  MicIcon,
   ClipboardIcon,
   ColorPickerIcon,
   LineChartIcon,
@@ -21,6 +22,7 @@ import {
 } from "./settings/icons";
 import UpdatesSection from "./settings/UpdatesSection";
 import VoiceSection from "./settings/VoiceSection";
+import DictationSection from "./settings/DictationSection";
 import GeneralSection from "./settings/GeneralSection";
 import AppearanceSection from "./settings/AppearanceSection";
 import { ControlsIcon } from "./settings/icons";
@@ -28,6 +30,7 @@ import { ShortcutKeys } from "./settings/ShortcutRecorder";
 
 const SECTIONS = [
   { id: "general", label: "Controls", icon: ControlsIcon },
+  { id: "dictation", label: "Dictation", icon: MicIcon },
   { id: "appearance", label: "Wheel & color", icon: ColorPickerIcon },
   { id: "ai", label: "AI", icon: SparkleIcon },
   { id: "voice", label: "Voice", icon: SpeakerIcon },
@@ -176,6 +179,7 @@ export default function Settings() {
               <AiSection settings={settings} onChange={update} />
             </>
           )}
+          {section === "dictation" && <DictationSection settings={settings} onChange={update} />}
           {section === "voice" && <VoiceSection settings={settings} onChange={update} />}
           {section === "clipboard" && <ClipboardSection settings={settings} onChange={update} />}
           {section === "history" && <AiHistory />}

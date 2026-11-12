@@ -121,6 +121,34 @@ pub(crate) fn stream_chat_with_timeout(
     cancelled: &dyn Fn() -> bool,
     timeout: std::time::Duration,
 ) -> Result<String, String> {
+    stream(app, provider, model, messages, on_delta, cancelled, timeout, true)
+}
+
+/// One prompt in, one reply out, with no `ai-delta` events. For work that is
+/// not part of the conversation (dictation polish): broadcasting its tokens
+/// would print them into an open AI panel. Still metered against the budget.
+pub fn complete(
+    app: &tauri::AppHandle,
+    provider: Provider,
+    model: &str,
+    prompt: &str,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    let messages = [("user".to_string(), prompt.to_string())];
+    stream(app, provider, model, &messages, &mut |_| {}, &|| false, timeout, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream(
+    app: &tauri::AppHandle,
+    provider: Provider,
+    model: &str,
+    messages: &[(String, String)],
+    on_delta: &mut dyn FnMut(&str),
+    cancelled: &dyn Fn() -> bool,
+    timeout: std::time::Duration,
+    broadcast: bool,
+) -> Result<String, String> {
     if cancelled() {
         return Err("Conversation closed".into());
     }
@@ -218,7 +246,9 @@ pub(crate) fn stream_chat_with_timeout(
 
         if let Some(text) = stream_delta(provider, &event)? {
             full_text.push_str(text);
-            let _ = app.emit("ai-delta", text);
+            if broadcast {
+                let _ = app.emit("ai-delta", text);
+            }
             on_delta(text);
         }
     }

@@ -23,7 +23,7 @@ const LEVEL_BARS = 5;
 /// anything above this is shouting and just pins the meter.
 const LEVEL_CEILING = 0.22;
 
-type Mode = "menu" | "listening" | "speaking" | "error" | "speech-error" | "toast";
+type Mode = "menu" | "listening" | "polishing" | "speaking" | "error" | "speech-error" | "toast";
 
 interface Toast {
   title: string;
@@ -202,6 +202,7 @@ export default function Wheel() {
       setMode("listening");
     });
     const unlistenTick = listen<DictationTick>("dictation-tick", (e) => setTick(e.payload));
+    const unlistenPolishing = listen("dictation-polishing", () => setMode("polishing"));
     const unlistenError = listen<string>("dictation-error", (e) => {
       setError(e.payload);
       setMode("error");
@@ -242,6 +243,7 @@ export default function Wheel() {
       unlistenShown.then((f) => f());
       unlistenListening.then((f) => f());
       unlistenTick.then((f) => f());
+      unlistenPolishing.then((f) => f());
       unlistenError.then((f) => f());
       unlistenToast.then((f) => f());
       unlistenSelected.then((f) => f());
@@ -342,6 +344,10 @@ export default function Wheel() {
         </svg>
       </StatusCircle>
     );
+  }
+
+  if (mode === "polishing") {
+    return <StatusCircle title="Polishing…" detail="tidying what you said" />;
   }
 
   if (mode === "error") {

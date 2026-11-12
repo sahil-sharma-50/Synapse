@@ -3,6 +3,14 @@ import type { Settings } from "../models";
 import { chooseAndPreviewVoice, isCurrentPreview } from "./voicePreview";
 
 const settings: Settings = {
+  dictation: {
+    remove_fillers: true,
+    spoken_commands: true,
+    polish: "off",
+    replacements: [],
+    save_history: true,
+    hold_to_talk: false,
+  },
   ai: {
     custom_greetings: "",
     speak_replies: true,

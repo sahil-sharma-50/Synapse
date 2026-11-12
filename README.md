@@ -39,6 +39,16 @@ The radial menu provides eight actions:
 | Settings            | Controls shortcuts, wheel appearance, AI, voice, clipboard, usage, conversations, and updates.                                       |
 | Force Quit          | Exits the background app.                                                                                                            |
 
+### Dictation that types what you meant (development)
+
+Settings → Dictation controls what happens between recognition and the paste. These changes are in the development checkout, not the published installer.
+
+- **Clean-up, offline.** Hesitation sounds ("um", "uh") are removed, and "new line" or "new paragraph" spoken as its own clause becomes a line break.
+- **Dictionary and snippets.** Correct names the recogniser mishears, or expand a short phrase such as "my address" into longer text.
+- **AI polish, optional.** Rewrite each dictation as clean text, an email, a chat message or notes, using your own provider key. Only the transcribed text is sent, never audio, and it counts toward your daily AI limit. If the request fails, the unpolished text is pasted. Off by default, which keeps dictation fully offline.
+- **Hold to talk, optional.** Hold the dictation shortcut while speaking and release to finish. A quick tap still records until Enter.
+- **History and totals.** The last 200 dictations are kept on this PC so a paste that went to the wrong window can be recovered; history can be cleared or turned off. Words dictated, estimated typing time saved, speaking pace and a day streak are counted without storing text.
+
 ### Desktop commands (development)
 
 With Hybrid desktop control enabled in Settings ? AI, ask Synapse to ?open Calculator?, ?switch to VS Code?, ?open Downloads?, ?find the budget spreadsheet in Documents?, or ?what app am I in??. When several files or windows match, the orb shows numbered choices; click one or reply ?the second one?. File search reports the folders covered and any limits. An accepted Windows open request is reported as unverified when the document itself cannot be confirmed.

@@ -6,6 +6,7 @@ Tauri commands and desktop integration for Synapse. See the root [AGENTS.md](../
 
 - `lib.rs` — command registration, window lifecycle, shortcuts, and orchestration.
 - `asr.rs`, `model_download.rs` — local dictation and resumable ASR model download.
+- `dictation_text.rs`, `polish.rs`, `dictation_history.rs` — transcript clean-up, optional AI polish, and dictation history and totals.
 - `ai.rs`, `ai_history.rs`, `ai_usage.rs`, `desktop.rs`, `hybrid.rs` — provider requests, conversation and usage storage, and assisted desktop actions.
 - `notes.rs`, `clipboard_history.rs`, `storage.rs` — notes, clipboard history, and SQLite storage.
 - `inject.rs`, `screenshot.rs` — focus-aware text insertion and screen capture.

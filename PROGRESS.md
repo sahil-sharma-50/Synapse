@@ -2,6 +2,8 @@
 
 ## Current snapshot (2026-10-09)
 
+The development checkout (branch `feat/dictation-pro`) adds the dictation pipeline: offline clean-up, a dictionary with snippets, optional AI polish, optional hold-to-talk, and local history with totals, all under Settings → Dictation. Automated checks pass (175 Rust tests, 47 frontend tests, guards and selftest, Clippy, typecheck, lint, build). **Not yet exercised with a real microphone in the running app:** the end-to-end dictate → clean → polish → paste path, hold-to-talk release timing, and the "Polishing…" overlay state. The Settings page layout was checked in a browser against a faked backend only.
+
 The Synapse website is live at https://sahil-sharma-50.github.io/Synapse/. Its source and GitHub Pages workflow are in this repository; website changes deploy from `main`. The landing page uses the approved dark-and-white design, real app captures, an interactive wheel guide, and navigation that expands on scroll. Setup, privacy, and 404 pages share its styling. No signup or checkout is connected.
 
 Repository integration checks passed: 45 frontend tests, 162 Rust library tests (nine environment-dependent tests ignored), one native-host test, 40 Chrome companion tests, five website tests, 13 guard selftests, all nine guards, typecheck, lint, frontend build, Rust formatting and Clippy. This does not complete the interactive Windows/microphone acceptance described below or publish a new desktop installer.
