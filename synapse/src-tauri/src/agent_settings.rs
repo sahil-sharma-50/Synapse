@@ -22,18 +22,23 @@ const PAGES: [(&str, &str); 11] = [
 ];
 
 pub fn settings_uri(page: &str) -> Option<&'static str> {
-    let _ = page;
-    todo!()
+    let page = page.trim().to_lowercase();
+    PAGES.iter().find(|(name, _)| *name == page).map(|(_, uri)| *uri)
 }
 
 pub fn pages() -> Vec<&'static str> {
-    todo!()
+    PAGES.iter().map(|(name, _)| *name).collect()
 }
 
 /// Returns the target text size and whether it had to be clamped.
 pub fn text_size_target(current: u32, percent: Option<u32>, delta: Option<i32>) -> Result<(u32, bool), String> {
-    let _ = (current, percent, delta);
-    todo!()
+    let wanted = match (percent, delta) {
+        (Some(percent), None) => i64::from(percent),
+        (None, Some(delta)) => i64::from(current) + i64::from(delta),
+        _ => return Err("Give either a target percent or a change, not both.".into()),
+    };
+    let target = wanted.clamp(i64::from(TEXT_SIZE_MIN), i64::from(TEXT_SIZE_MAX));
+    Ok((target as u32, target != wanted))
 }
 
 #[cfg(test)]

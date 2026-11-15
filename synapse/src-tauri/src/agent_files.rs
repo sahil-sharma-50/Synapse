@@ -65,7 +65,7 @@ pub fn resolve(roots: &[PathBuf], input: &str) -> Result<PathBuf, String> {
         (root.clone(), rest)
     };
     let parts: Vec<&str> = rest.split('\\').filter(|part| !part.is_empty()).collect();
-    if parts.iter().any(|part| *part == "..") {
+    if parts.contains(&"..") {
         return Err(OUTSIDE.into());
     }
     if !parts.iter().all(|part| valid_component(part)) {

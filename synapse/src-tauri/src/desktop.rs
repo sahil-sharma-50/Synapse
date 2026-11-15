@@ -405,11 +405,28 @@ impl Desktop {
                         || control_type == Some(UIA_EditControlTypeId)
                         || control_type == Some(UIA_DocumentControlTypeId)
                     {
-                        controls.push(
-                            json!({"id":self.elements.len(), "name":name.chars().take(180).collect::<String>(),
+                        let mut control = json!({"id":self.elements.len(), "name":name.chars().take(180).collect::<String>(),
                             "kind":kind,"focused":element.CurrentHasKeyboardFocus().is_ok_and(|b| b.as_bool()),
-                            "value":value.chars().take(1200).collect::<String>()}),
-                        );
+                            "value":value.chars().take(1200).collect::<String>()});
+                        // Sliders and switches report their state so a setting can be read before and after a change.
+                        if let Ok(range) =
+                            element.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                        {
+                            if let (Ok(current), Ok(min), Ok(max)) =
+                                (range.CurrentValue(), range.CurrentMinimum(), range.CurrentMaximum())
+                            {
+                                control["value"] = json!(current.to_string());
+                                control["min"] = json!(min);
+                                control["max"] = json!(max);
+                            }
+                        } else if let Ok(toggle) =
+                            element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                        {
+                            if let Ok(state) = toggle.CurrentToggleState() {
+                                control["toggled"] = json!(state == ToggleState_On);
+                            }
+                        }
+                        controls.push(control);
                         self.elements.push(element.clone());
                     }
                 }
@@ -942,6 +959,106 @@ impl Desktop {
         launch_chrome(url)
     }
 
+    /// Opens a Windows Settings page and makes the Settings window the target.
+    /// Callers pass a URI from `agent_settings::settings_uri`; anything that is
+    /// not an `ms-settings:` URI is refused here as well.
+    pub fn open_settings(&mut self, uri: &str, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+        if !uri.starts_with("ms-settings:") || uri.contains(char::is_whitespace) {
+            return Err("Not a Windows Settings page.".into());
+        }
+        if cancelled() {
+            return Err("Task stopped".into());
+        }
+        shell_open(uri)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if cancelled() {
+                return Err("Stopped after Windows accepted the request; Settings may still open.".into());
+            }
+            let found = xcap::Window::all()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter_map(|w| w.id().ok().and_then(|id| window_identity(id).ok()))
+                .find(|w| {
+                    w.title == "Settings"
+                        && (w.app.eq_ignore_ascii_case("ApplicationFrameHost")
+                            || w.app.eq_ignore_ascii_case("SystemSettings"))
+                });
+            if let Some(window) = found {
+                self.select_target(window.window)?;
+                let _ = self.focus();
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err("Windows accepted the request, but I couldn't find the Settings window.".into())
+    }
+
+    /// Sets a slider, switch or value field and returns the value read back.
+    pub fn set_value(&self, id: usize, value: &str) -> Result<String, String> {
+        self.element_name(id)?;
+        self.prepare_input()?;
+        let element = &self.elements[id];
+        unsafe {
+            if let Ok(range) = element.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId) {
+                let wanted: f64 = value
+                    .trim()
+                    .trim_end_matches('%')
+                    .parse()
+                    .map_err(|_| "Give this slider a number.")?;
+                if !wanted.is_finite() {
+                    return Err("Give this slider a number.".into());
+                }
+                let (min, max) = (
+                    range.CurrentMinimum().map_err(|e| e.to_string())?,
+                    range.CurrentMaximum().map_err(|e| e.to_string())?,
+                );
+                if range.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(false) {
+                    return Err("This slider cannot be changed.".into());
+                }
+                range.SetValue(wanted.clamp(min, max)).map_err(|e| e.to_string())?;
+                return range.CurrentValue().map(|v| v.to_string()).map_err(|e| e.to_string());
+            }
+            if let Ok(toggle) = element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+                let wanted = match value.trim().to_lowercase().as_str() {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => return Err("Set a switch to on or off.".into()),
+                };
+                let is_on = || toggle.CurrentToggleState().map(|s| s == ToggleState_On);
+                if is_on().map_err(|e| e.to_string())? != wanted {
+                    toggle.Toggle().map_err(|e| e.to_string())?;
+                }
+                let now = is_on().map_err(|e| e.to_string())?;
+                if now != wanted {
+                    return Err("The switch did not change.".into());
+                }
+                return Ok(if now { "on" } else { "off" }.into());
+            }
+            if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                if value.len() > 8000 {
+                    return Err("Set at most 8,000 bytes at a time.".into());
+                }
+                pattern
+                    .SetValue(&windows::core::BSTR::from(value))
+                    .map_err(|e| e.to_string())?;
+                return pattern.CurrentValue().map(|v| v.to_string()).map_err(|e| e.to_string());
+            }
+        }
+        Err("This control has no settable value.".into())
+    }
+
+    /// Web content is driven only through the Chrome companion, never by
+    /// on-screen input, so callers refuse screen tools when this is true.
+    pub fn target_is_chrome(&self) -> bool {
+        self.target.as_ref().is_some_and(|target| {
+            target
+                .executable
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("chrome.exe"))
+        })
+    }
+
     pub fn screenshot(&self) -> Result<String, String> {
         let window = xcap::Window::all()
             .map_err(|e| e.to_string())?
@@ -1320,6 +1437,44 @@ mod tests {
             assert!(validate_url(url).is_err());
         }
         assert!(validate_url("https://example.com/path").is_ok());
+    }
+
+    #[test]
+    #[ignore = "Opens Windows Settings on the text-size page and reads its slider; changes nothing"]
+    fn settings_text_size_slider_is_readable() {
+        let mut desktop = Desktop::new().unwrap();
+        desktop
+            .open_settings("ms-settings:easeofaccess-display", &|| false)
+            .unwrap();
+        let mut slider = None;
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let state = desktop.observe().unwrap();
+            slider = state["controls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["min"].is_number())
+                .cloned();
+            if slider.is_some() {
+                for control in state["controls"].as_array().unwrap() {
+                    println!("{control}");
+                }
+                break;
+            }
+        }
+        let hwnd = desktop.hwnd();
+        unsafe {
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_CLOSE,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+        let slider = slider.expect("the text-size page exposes a slider with a range");
+        let value: f64 = slider["value"].as_str().unwrap().parse().unwrap();
+        assert!((100.0..=225.0).contains(&value), "{slider}");
     }
 
     #[test]
