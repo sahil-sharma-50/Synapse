@@ -1,3 +1,5 @@
+#[cfg(target_os = "windows")]
+mod agent_files;
 mod ai;
 mod ai_history;
 mod ai_usage;
