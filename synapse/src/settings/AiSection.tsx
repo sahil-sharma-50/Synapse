@@ -261,6 +261,28 @@ export default function AiSection({
           />
         </label>
         <label className="set-card-row">
+          <span className="set-label-stack">
+            <span className="set-label">Assistant model</span>
+            <span className="set-sublabel" id="agent-model-help">
+              Used for multi-step PC tasks. Stronger models cost more per task.
+            </span>
+          </span>
+          <span className="set-control">
+            <input
+              className="set-input"
+              type="text"
+              value={settings.ai.agent_model ?? "openai/gpt-6.1-terra"}
+              maxLength={120}
+              placeholder="openai/gpt-6.1-terra"
+              spellCheck={false}
+              aria-describedby="agent-model-help"
+              onChange={(event) =>
+                onChange({ ...settings, ai: { ...settings.ai, agent_model: event.target.value } })
+              }
+            />
+          </span>
+        </label>
+        <label className="set-card-row">
           <span className="set-label">Start AI with typing</span>
           <input
             type="checkbox"

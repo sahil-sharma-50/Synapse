@@ -109,6 +109,9 @@ pub struct AiSettings {
     pub openai_model: String,
     #[serde(default = "default_openrouter_model")]
     pub openrouter_model: String,
+    /// Model for multi-step PC tasks, as an OpenRouter-style `vendor/model` id.
+    #[serde(default = "default_agent_model")]
+    pub agent_model: String,
     #[serde(default = "default_true")]
     pub speak_replies: bool,
     #[serde(default)]
@@ -144,6 +147,14 @@ fn default_openrouter_model() -> String {
     "openrouter/auto".to_string()
 }
 
+/// A current mid-tier model with tool calling and image input, chosen from the
+/// OpenRouter catalog on 2026-11-15 ($1 / $5 per million tokens).
+pub const DEFAULT_AGENT_MODEL: &str = "openai/gpt-6.1-terra";
+
+fn default_agent_model() -> String {
+    DEFAULT_AGENT_MODEL.to_string()
+}
+
 impl Default for AiSettings {
     fn default() -> Self {
         Self {
@@ -155,6 +166,7 @@ impl Default for AiSettings {
             anthropic_model: default_anthropic_model(),
             openai_model: default_openai_model(),
             openrouter_model: default_openrouter_model(),
+            agent_model: default_agent_model(),
             speak_replies: true,
             typing_mode: false,
             voice_address_required: true,
@@ -482,6 +494,17 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_model_defaults_when_missing() {
+        let path = temp_dir("agent-model").join("settings.json");
+        std::fs::write(&path, r#"{"ai":{"provider":"openai"}}"#).unwrap();
+        let mut settings = load(&path);
+        assert_eq!(settings.ai.agent_model, "openai/gpt-6.1-terra");
+        settings.ai.agent_model = "vendor/other".into();
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).ai.agent_model, "vendor/other");
+    }
 
     #[test]
     fn openrouter_defaults_and_preserves_each_providers_model() {

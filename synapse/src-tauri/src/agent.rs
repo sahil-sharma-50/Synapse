@@ -221,6 +221,115 @@ pub fn run_loop(
     }
 }
 
+const MAX_OUTPUT_TOKENS: u64 = 4000;
+
+/// OpenRouter is preferred when both keys exist: it reaches every vendor's
+/// models through one tool-calling format.
+pub fn provider_for(has_openrouter: bool, has_openai: bool) -> Result<crate::ai::Provider, String> {
+    if has_openrouter {
+        Ok(crate::ai::Provider::Openrouter)
+    } else if has_openai {
+        Ok(crate::ai::Provider::Openai)
+    } else {
+        Err("Add an OpenRouter or OpenAI key in Settings → AI to use the assistant.".into())
+    }
+}
+
+/// The setting holds an OpenRouter-style id (`vendor/model`); OpenAI's own API
+/// wants the bare model name.
+pub fn model_id(setting: &str, provider: crate::ai::Provider) -> String {
+    let setting = match setting.trim() {
+        "" => crate::settings::DEFAULT_AGENT_MODEL,
+        other => other,
+    };
+    match provider {
+        crate::ai::Provider::Openai => setting.strip_prefix("openai/").unwrap_or(setting).to_owned(),
+        _ => setting.to_owned(),
+    }
+}
+
+fn request_body(model: &str, provider: crate::ai::Provider, messages: &[Value], tools: &Value) -> Value {
+    let mut body = json!({"model":model,"messages":messages,"tools":tools,"tool_choice":"auto"});
+    // OpenAI's current models reject `max_tokens`; OpenRouter normalizes it for every vendor.
+    let limit = match provider {
+        crate::ai::Provider::Openai => "max_completion_tokens",
+        _ => "max_tokens",
+    };
+    body[limit] = json!(MAX_OUTPUT_TOKENS);
+    body
+}
+
+/// The real model: a metered chat-completions request with tools.
+struct ProviderModel<'a> {
+    app: &'a tauri::AppHandle,
+    provider: crate::ai::Provider,
+    model: String,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl Model for ProviderModel<'_> {
+    fn turn(&mut self, messages: &[Value], tools: &Value) -> Result<Value, String> {
+        static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+        let started = Instant::now();
+        let (name, endpoint) = match self.provider {
+            crate::ai::Provider::Openai => ("openai", "https://api.openai.com/v1/chat/completions"),
+            _ => ("openrouter", "https://openrouter.ai/api/v1/chat/completions"),
+        };
+        let key = crate::ai::get_api_key(self.provider)?;
+        let body = request_body(&self.model, self.provider, messages, tools);
+        // Image bytes are priced as a frame, not as text, so they are left out of the byte estimate.
+        let image = messages.iter().any(|m| m["content"].is_array());
+        let text_bytes: usize = messages
+            .iter()
+            .map(|m| match m["content"].as_array() {
+                Some(parts) => parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .map(str::len)
+                    .sum::<usize>(),
+                None => m.to_string().len(),
+            })
+            .sum::<usize>()
+            + tools.to_string().len();
+        let meter = crate::ai_usage::Meter::begin(self.app, name, &self.model, text_bytes, MAX_OUTPUT_TOKENS, image)?;
+        if (self.cancelled)() {
+            meter.rejected()?;
+            return Err("Task stopped".into());
+        }
+        let response = CLIENT
+            .get_or_init(reqwest::blocking::Client::new)
+            .post(endpoint)
+            .bearer_auth(key)
+            .timeout(std::time::Duration::from_secs(90))
+            .json(&body)
+            .send()
+            .map_err(|e| format!("I couldn't reach the AI provider: {e}"))?;
+        let status = response.status();
+        let value: Value = response.json().map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            if status.is_client_error() {
+                meter.rejected()?;
+            }
+            return Err(format!(
+                "{}: {}",
+                self.model,
+                value["error"]["message"].as_str().unwrap_or("Provider request failed")
+            ));
+        }
+        meter.settle(&value["usage"], value["model"].as_str(), value["id"].as_str())?;
+        eprintln!(
+            "[ai-timing] model={} request_ms={}",
+            self.model,
+            started.elapsed().as_millis()
+        );
+        let message = value["choices"][0]["message"].clone();
+        if message.is_null() {
+            return Err("The AI provider returned an empty reply.".into());
+        }
+        Ok(message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,6 +643,42 @@ mod tests {
         .into();
         go(&mut model, &mut tools).unwrap();
         assert!(model.seen.iter().flatten().all(|m| m.get("_surface").is_none()));
+    }
+
+    #[test]
+    fn provider_prefers_openrouter() {
+        use crate::ai::Provider;
+        assert!(matches!(provider_for(true, true), Ok(Provider::Openrouter)));
+        assert!(matches!(provider_for(true, false), Ok(Provider::Openrouter)));
+        assert!(matches!(provider_for(false, true), Ok(Provider::Openai)));
+        assert!(provider_for(false, false).is_err_and(|e| e.contains("Settings → AI")));
+    }
+
+    #[test]
+    fn model_id_strips_vendor_for_openai() {
+        use crate::ai::Provider;
+        assert_eq!(model_id("openai/gpt-6.1-terra", Provider::Openai), "gpt-6.1-terra");
+        assert_eq!(
+            model_id("openai/gpt-6.1-terra", Provider::Openrouter),
+            "openai/gpt-6.1-terra"
+        );
+        assert_eq!(model_id(" gpt-6.1-terra ", Provider::Openai), "gpt-6.1-terra");
+        assert_eq!(model_id("", Provider::Openrouter), "openai/gpt-6.1-terra");
+    }
+
+    #[test]
+    fn request_body_uses_each_providers_token_field() {
+        use crate::ai::Provider;
+        let messages = vec![json!({"role":"user","content":"hi"})];
+        let tools = json!([]);
+        let openai = request_body("gpt-6.1-terra", Provider::Openai, &messages, &tools);
+        assert_eq!(openai["max_completion_tokens"], 4000);
+        assert!(openai.get("max_tokens").is_none());
+        let router = request_body("openai/gpt-6.1-terra", Provider::Openrouter, &messages, &tools);
+        assert_eq!(router["max_tokens"], 4000);
+        assert_eq!(router["tool_choice"], "auto");
+        assert_eq!(router["model"], "openai/gpt-6.1-terra");
+        assert_eq!(router["messages"], json!(messages));
     }
 
     #[test]

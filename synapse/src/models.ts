@@ -11,6 +11,8 @@ export interface AiSettings {
   anthropic_model: string;
   openai_model: string;
   openrouter_model: string;
+  /** Model for multi-step PC tasks, as an OpenRouter-style `vendor/model` id. */
+  agent_model?: string;
   speak_replies: boolean;
   typing_mode: boolean;
   voice_address_required: boolean;
