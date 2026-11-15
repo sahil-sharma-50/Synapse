@@ -1,5 +1,13 @@
 # Synapse — Session Handoff
 
+## Unified assistant (2026-11-15, branch `feat/unified-assistant`)
+
+Hybrid mode now runs one tool-calling agent (`agent.rs`) instead of the Jev router and three separate loops; see AGENTS.md "Hybrid mode is one tool-calling agent". Design and plan: `docs/superpowers/specs/2026-11-15-unified-assistant-design.md`, `docs/superpowers/plans/2026-11-15-unified-assistant.md`.
+
+Live typed acceptance on the development machine (requests sent through the AI panel's own commands, model `openai/gpt-6.1-terra` via OpenRouter): "open youtube and search for samay raina new video" opened the results and brought Chrome to the front (4.3 s); "change the font size of my computer by 20%" moved Windows text size 100 → 120 and was restored to 100 by request; "create a new project on desktop with name testing and create a simple .html file" wrote `Desktop\testing\index.html` (5.3 s, no prompt). Fast-path "scroll down" / "pause it" stayed local (0.1–0.7 s). Two defects found live and fixed with regression tests: the model asked which direction for "by 20%", and it retracted an earlier fast-path action when asked about it. Rust suite 225 passed (10 ignored), clippy clean.
+
+Not verified: spoken (microphone) runs, multiple Chrome windows, non-English Settings UI.
+
 ## Current snapshot (2026-10-09)
 
 The development checkout (branch `feat/dictation-pro`) adds the dictation pipeline: offline clean-up, a dictionary with snippets, optional AI polish, optional hold-to-talk, and local history with totals, all under Settings → Dictation. Automated checks pass (175 Rust tests, 47 frontend tests, guards and selftest, Clippy, typecheck, lint, build). **Not yet exercised with a real microphone in the running app:** the end-to-end dictate → clean → polish → paste path, hold-to-talk release timing, and the "Polishing…" overlay state. The Settings page layout was checked in a browser against a faked backend only.

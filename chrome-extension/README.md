@@ -2,7 +2,7 @@
 
 Windows and Chrome 125+; one ordinary profile. Chrome control uses Synapse's hybrid mode and saved OpenRouter/OpenAI keys. Typed commands do not require speech downloads.
 
-Companion 0.1.5 runs common open/search/scroll/play/pause/back/forward/reload/duplicate commands locally and supports scoped workflow recording/replay. Browser follow-ups use the previous task tab in the same conversation. Complex tasks use Jev for concrete action choices and the general planner when text or other parameters must be generated. Website loading and cloud requests still affect total latency.
+Companion 0.1.5 runs common open/search/scroll/play/pause/back/forward/reload/duplicate commands locally and supports scoped workflow recording/replay. Browser follow-ups use the previous task tab in the same conversation. Everything else goes to Synapse's unified assistant, which plans the whole task and can mix browser steps with apps, files and Windows settings (for example "open YouTube and search for …"). It brings Chrome to the front after opening or searching a page. The companion itself is unchanged. Website loading and cloud requests still affect total latency.
 
 For recurring tasks, open **Settings → AI → Teach Synapse · Workflows**. Record a selected tab, pause or stop, then edit and test its saved steps. Entered values become input placeholders; sensitive fields are excluded. See the [workflow guide](../docs/teach-synapse.md). Reload this extension at `chrome://extensions` after updating to 0.1.5, then reconnect.
 
