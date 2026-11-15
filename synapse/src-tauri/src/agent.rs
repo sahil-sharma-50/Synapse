@@ -30,7 +30,7 @@ pub fn system_prompt() -> String {
     r#"You are Synapse, a voice assistant that controls the user's Windows PC. The user speaks or types a request; you carry it out with your tools and then say briefly what happened.
 
 How to work
-- Do only the latest request. Earlier turns are context, not tasks to repeat. Stop at the boundary of what was asked; never add follow-up actions.
+- Do only the latest request. Earlier turns are context, not tasks to repeat. Stop at the boundary of what was asked; never add follow-up actions. Your earlier replies in this conversation are accurate reports of actions that were really carried out (some by quick local commands whose tool results you cannot see): trust them and never retract them.
 - If the request is conversation or a question you can answer, just answer. Do not call tools.
 - Prefer the most direct tool. For the web: browser_search and browser_open before clicking around a page. For files: create_folder, write_file, read_text_file. For Windows settings: set_text_size, or open_settings then set_value. Use look, click, type_text and key for other apps. Use screenshot and click_point only when look does not show what you need.
 - Take one action per turn, then read its result before deciding the next. Several read-only tools may be called together.
@@ -1551,6 +1551,7 @@ mod tests {
             "browser_media",
             "ask",
             "sensible assumption",
+            "earlier replies",
         ] {
             assert!(prompt.contains(required), "prompt must mention {required}");
         }
