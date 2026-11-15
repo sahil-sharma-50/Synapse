@@ -66,6 +66,9 @@ pub enum Tool {
         kind: Option<String>,
         #[serde(default)]
         location: Option<String>,
+        /// Open the match when exactly one file or folder has this name.
+        #[serde(default)]
+        open: bool,
     },
     OpenPath {
         path: String,
@@ -234,13 +237,14 @@ pub fn schemas() -> Value {
         tool("browser_activate_tab", "Switch to a tab from browser_tabs.", json!({"tab":{"type":"integer"}}), &["tab"]),
         tool("browser_close_tab", "Close a tab from browser_tabs.", json!({"tab":{"type":"integer"}}), &["tab"]),
         tool("browser_duplicate_tab", "Duplicate the current tab.", json!({}), &[]),
-        tool("open_app", "Open an installed Windows app, or bring it to the front if it is running.", json!({"name":{"type":"string"}}), &["name"]),
+        tool("open_app", "Open an installed Windows app, or bring it to the front if it is running. If several apps match, the user is shown a list to pick from.", json!({"name":{"type":"string"}}), &["name"]),
         tool("switch_app", "Bring an app that is already running to the front. Never launches.", json!({"name":{"type":"string"}}), &["name"]),
         tool("list_windows", "List the open windows.", json!({}), &[]),
-        tool("find_path", "Find files or folders by name in Desktop, Documents and Downloads.",
+        tool("find_path", "Find files or folders by name in Desktop, Documents and Downloads. Matches are shown to the user as a numbered list they can pick from, which ends your turn.",
             json!({"name":{"type":"string","description":"Words from the file or folder name."},
                 "kind":{"type":"string","enum":["file","folder"]},
-                "location":{"type":"string","description":"Optional folder to search, starting with Desktop, Documents or Downloads."}}), &["name"]),
+                "location":{"type":"string","description":"Optional folder to search: Desktop, Documents, Downloads, or current (the open Explorer folder)."},
+                "open":{"type":"boolean","description":"True only when the user asked to open the match."}}), &["name"]),
         tool("open_path", "Open a file or folder with its default app.", json!({"path":path}), &["path"]),
         tool("create_folder", "Create a folder (and any missing parent folders).", json!({"path":path}), &["path"]),
         tool("write_file", "Create a text file with the given content, or replace a file you created earlier in this task.",
@@ -434,6 +438,19 @@ mod tests {
                 engine: "youtube".into()
             })
         );
+        assert_eq!(
+            parse("find_path", r#"{"name":"budget","open":true}"#),
+            Ok(Tool::FindPath {
+                name: "budget".into(),
+                kind: None,
+                location: None,
+                open: true
+            })
+        );
+        assert!(matches!(
+            parse("find_path", r#"{"name":"budget"}"#),
+            Ok(Tool::FindPath { open: false, .. })
+        ));
         // Models send "" or "{}" for tools without arguments.
         assert_eq!(parse("look", ""), Ok(Tool::Look));
         assert_eq!(parse("look", "{}"), Ok(Tool::Look));

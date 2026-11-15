@@ -470,9 +470,11 @@ fn task_params(scope: &str, previous: Option<u64>) -> Result<Value, String> {
     }
 }
 
-pub(crate) fn is_direct_command(command: &str, browser_followup: bool) -> bool {
-    visible_video_request(command)
-        || direct_command(command).is_some_and(|(scope, _)| {
+/// True when `run` carries out `command` with no model call at all. Named-video
+/// requests are excluded: they need judgement, so the unified assistant takes them.
+pub(crate) fn is_model_free_command(command: &str, browser_followup: bool) -> bool {
+    !visible_video_request(command)
+        && direct_command(command).is_some_and(|(scope, _)| {
             scope != "previous" || browser_followup || command.to_ascii_lowercase().contains("chrome")
         })
 }
@@ -1208,9 +1210,10 @@ mod tests {
         );
         assert_eq!(video_scope("open the video Sora memes in a new tab", true), "previous");
         assert_eq!(video_scope("open the video Sora memes", true), "previous");
-        assert!(!is_direct_command("scroll down", false));
-        assert!(is_direct_command("scroll down", true));
-        assert!(is_direct_command("scroll down on Chrome", false));
+        assert!(!is_model_free_command("scroll down", false));
+        assert!(is_model_free_command("scroll down", true));
+        assert!(is_model_free_command("scroll down on Chrome", false));
+        assert!(!is_model_free_command("play the video Sora memes", true));
         assert!(
             matches!(direct_command("Can you open YouTube in a new tab on Chrome please?"), Some(("new", Action::OpenUrl { url })) if url == "https://www.youtube.com/")
         );

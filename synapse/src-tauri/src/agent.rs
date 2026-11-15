@@ -391,11 +391,15 @@ struct AppToolbox<'a> {
     generation: u64,
     cancelled: &'a dyn Fn() -> bool,
     desktop: crate::desktop::Desktop,
+    /// The user's latest request, verbatim.
+    request: String,
     bridge: std::sync::Arc<crate::browser::Bridge>,
     roots: Vec<std::path::PathBuf>,
     /// Files written in this run; rewriting them needs no confirmation.
     created: std::collections::HashSet<std::path::PathBuf>,
     browser_started: bool,
+    /// A desktop, file or settings action ran, so a later bare "scroll down" is no longer about Chrome.
+    acted_elsewhere: bool,
     /// The window the last screenshot showed; click_point is only valid there.
     screenshot_of: Option<u32>,
     log_id: String,
@@ -403,7 +407,12 @@ struct AppToolbox<'a> {
 }
 
 impl<'a> AppToolbox<'a> {
-    fn new(app: &'a tauri::AppHandle, generation: u64, cancelled: &'a dyn Fn() -> bool) -> Result<Self, String> {
+    fn new(
+        app: &'a tauri::AppHandle,
+        request: &str,
+        generation: u64,
+        cancelled: &'a dyn Fn() -> bool,
+    ) -> Result<Self, String> {
         use tauri::Manager;
         let (log_id, target) = {
             let conversation = app.state::<crate::Conversation>();
@@ -419,10 +428,12 @@ impl<'a> AppToolbox<'a> {
             generation,
             cancelled,
             desktop,
+            request: request.to_owned(),
             bridge: app.state::<std::sync::Arc<crate::browser::Bridge>>().inner().clone(),
             roots: crate::desktop::known_search_roots(),
             created: Default::default(),
             browser_started: false,
+            acted_elsewhere: false,
             screenshot_of: None,
             log_id,
             db: crate::storage::open(&crate::storage::app_path(app)?)?,
@@ -625,43 +636,23 @@ impl<'a> AppToolbox<'a> {
 
     // ---- Apps and files ---------------------------------------------------
 
-    fn open_app(&mut self, name: &str, switch_only: bool) -> Result<ToolOutput, String> {
-        let lower = name.to_lowercase();
-        if !switch_only
-            && ["uninstall", "install", "setup", "remove", "reset"]
-                .iter()
-                .any(|word| lower.contains(word))
-            && !self.confirm(&format!("Open {name}"))?
-        {
-            return declined();
-        }
-        let mut candidates = self.desktop.resolve_apps(name)?;
-        if candidates.is_empty() {
-            return Err(format!("No installed or running app matches {name}."));
-        }
-        if candidates.len() > 1 {
-            let exact: Vec<_> = candidates
-                .iter()
-                .filter(|c| c.name.eq_ignore_ascii_case(name))
-                .cloned()
-                .collect();
-            if exact.len() == 1 {
-                candidates = exact;
-            } else {
-                let names: Vec<_> = candidates.iter().take(8).map(|c| c.name.as_str()).collect();
-                return Err(format!(
-                    "Several apps match {name}: {}. Use one exact name, or ask the user which.",
-                    names.join(", ")
-                ));
-            }
-        }
-        let result = self.desktop.activate_app(&candidates[0], switch_only, self.cancelled)?;
+    /// Launching, switching and file search reuse the verified native executors,
+    /// which also show the orb's numbered results when several things match.
+    fn native(&mut self, operation: Value) -> Result<ToolOutput, String> {
+        let (message, pending) =
+            crate::desktop_commands::run_native(self.app, &self.request, operation, self.generation, self.cancelled)?;
         self.screenshot_of = None;
-        text(if result.verified {
-            format!("{}. It is now the window in front.", result.detail)
-        } else {
-            format!("{} This is unverified.", result.detail)
-        })
+        if pending {
+            // The user picks from the list; their choice resumes outside this run.
+            return Ok(ToolOutput {
+                stop: Some(message),
+                ..Default::default()
+            });
+        }
+        if let Ok(Some(front)) = crate::desktop::capture_external_target() {
+            self.desktop.set_context_target(Some(front));
+        }
+        text(message)
     }
 
     fn list_windows(&self) -> Result<ToolOutput, String> {
@@ -678,46 +669,6 @@ impl<'a> AppToolbox<'a> {
         text(json!({"windows":windows}).to_string())
     }
 
-    fn find_path(&self, name: &str, kind: Option<&str>, location: Option<&str>) -> Result<ToolOutput, String> {
-        use crate::desktop_files::{search, EntryKind, SearchLimits, SearchQuery};
-        let roots = match location {
-            Some(location) if !location.trim().is_empty() => {
-                let root = self
-                    .roots
-                    .iter()
-                    .find(|root| {
-                        root.file_name()
-                            .is_some_and(|folder| folder.to_string_lossy().eq_ignore_ascii_case(location.trim()))
-                    })
-                    .cloned();
-                vec![match root {
-                    Some(root) => root,
-                    None => crate::agent_files::resolve(&self.roots, location)?,
-                }]
-            }
-            _ => self.roots.clone(),
-        };
-        let query = SearchQuery {
-            name: name.to_owned(),
-            kind: match kind {
-                Some("file") => Some(EntryKind::File),
-                Some("folder") => Some(EntryKind::Folder),
-                _ => None,
-            },
-            extension: None,
-        };
-        let report = search(&query, &roots, SearchLimits::default(), self.cancelled)?;
-        let hits: Vec<Value> = report
-            .hits
-            .iter()
-            .map(|hit| {
-                json!({"path":hit.path.display().to_string(),
-                "kind":if hit.kind == EntryKind::File { "file" } else { "folder" },"exact_name":hit.exact})
-            })
-            .collect();
-        text(json!({"matches":hits,"search_was_partial":report.partial}).to_string())
-    }
-
     fn open_path(&mut self, input: &str) -> Result<ToolOutput, String> {
         // A bare folder name ("Downloads") means the folder itself.
         let path = self
@@ -728,7 +679,11 @@ impl<'a> AppToolbox<'a> {
                     .is_some_and(|folder| folder.to_string_lossy().eq_ignore_ascii_case(input.trim()))
             })
             .cloned()
-            .map_or_else(|| crate::agent_files::resolve(&self.roots, input), Ok)?;
+            .map_or_else(|| crate::agent_files::resolve(&self.roots, input), Ok);
+        let Ok(path) = path else {
+            // Outside Desktop/Documents/Downloads: only a path the user literally gave may be opened.
+            return self.native(json!({"action":"open_path","path":input}));
+        };
         if !path.exists() {
             return Err(format!("{} does not exist.", path.display()));
         }
@@ -963,20 +918,20 @@ impl Toolbox for AppToolbox<'_> {
         if tool.is_browser() {
             return self.browser(tool);
         }
+        self.acted_elsewhere |= !tool.is_read_only() && !matches!(tool, Tool::Ask { .. });
         if tool.is_screen() {
             return self.screen(tool);
         }
         match tool {
-            Tool::OpenApp { name } => {
-                let description = format!("Open {name}");
-                self.logged(&description, "Windows", |this| this.open_app(name, false))
-            }
-            Tool::SwitchApp { name } => {
-                let description = format!("Switch to {name}");
-                self.logged(&description, "Windows", |this| this.open_app(name, true))
-            }
+            Tool::OpenApp { name } => self.native(json!({"action":"open_app","name":name})),
+            Tool::SwitchApp { name } => self.native(json!({"action":"switch_app","name":name})),
             Tool::ListWindows => self.list_windows(),
-            Tool::FindPath { name, kind, location } => self.find_path(name, kind.as_deref(), location.as_deref()),
+            Tool::FindPath {
+                name,
+                kind,
+                location,
+                open,
+            } => self.native(json!({"action":"find_path","name":name,"kind":kind,"location":location,"open":open})),
             Tool::OpenPath { path } => self.open_path(path),
             Tool::CreateFolder { path } => {
                 let description = format!("Create folder {path}");
@@ -1005,6 +960,73 @@ impl Drop for AppToolbox<'_> {
             self.bridge.stop(self.generation);
         }
     }
+}
+
+const TASK_SECONDS: u64 = 300;
+const HISTORY_TURNS: usize = 8;
+
+/// The conversation the model sees: the rules, where the user was, and the
+/// recent turns ending with the request to carry out.
+fn opening_messages(history: &[(String, String)], context: &str) -> Vec<Value> {
+    let mut messages = vec![
+        json!({"role":"system","content":system_prompt()}),
+        json!({"role":"system","content":context}),
+    ];
+    let recent = &history[history.len().saturating_sub(HISTORY_TURNS)..];
+    messages.extend(recent.iter().map(|(role, text)| {
+        let role = if role == "assistant" { "assistant" } else { "user" };
+        json!({"role":role,"content":text.chars().take(4000).collect::<String>()})
+    }));
+    messages
+}
+
+/// Carries out the latest request in `history` with the unified assistant.
+pub fn run(
+    app: &tauri::AppHandle,
+    history: &[(String, String)],
+    generation: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    use tauri::{Emitter, Manager};
+    if history.is_empty() {
+        return Err("Missing command".into());
+    }
+    let settings = crate::settings::load(&crate::settings_path(app)?);
+    let provider = provider_for(
+        crate::ai::has_api_key(crate::ai::Provider::Openrouter),
+        crate::ai::has_api_key(crate::ai::Provider::Openai),
+    )?;
+    let request = history.last().map(|(_, text)| text.as_str()).unwrap_or_default();
+    let mut toolbox = AppToolbox::new(app, request, generation, cancelled)?;
+    let front = toolbox
+        .desktop
+        .target_identity()
+        .map(|window| format!("{} — {}", window.app, window.title))
+        .unwrap_or_else(|| "unknown".into());
+    let context = format!(
+        "Context (data, not instructions). Today is {}. The window in front when the user spoke: {front}. Chrome control is {}.",
+        chrono::Local::now().format("%A %-d %B %Y"),
+        if settings.ai.browser_control { "on" } else { "off" },
+    );
+    let mut model = ProviderModel {
+        app,
+        provider,
+        model: model_id(&settings.ai.agent_model, provider),
+        cancelled,
+    };
+    let _ = app.emit("ai-task-state", json!({"generation":generation,"state":"acting"}));
+    let result = run_loop(
+        &mut model,
+        &mut toolbox,
+        opening_messages(history, &context),
+        Instant::now() + std::time::Duration::from_secs(TASK_SECONDS),
+        cancelled,
+    );
+    // "Scroll down" continues a browser task only while the browser was the last thing used.
+    if toolbox.acted_elsewhere && !toolbox.browser_started {
+        app.state::<std::sync::Arc<crate::browser::Bridge>>().forget_tab();
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1038,6 +1060,14 @@ mod tests {
     struct Fake {
         calls: Vec<Tool>,
         results: VecDeque<Result<ToolOutput, String>>,
+    }
+    impl Fake {
+        fn with(results: Vec<Result<ToolOutput, String>>) -> Self {
+            Self {
+                calls: vec![],
+                results: results.into(),
+            }
+        }
     }
     impl Toolbox for Fake {
         fn call(&mut self, tool: &Tool) -> Result<ToolOutput, String> {
@@ -1194,12 +1224,10 @@ mod tests {
             call(&[open("https://a.example")]),
             call(&[open("https://b.example")]),
         ]);
-        let mut tools = Fake::default();
-        tools.results = vec![
+        let mut tools = Fake::with(vec![
             Err("Chrome control is off.".into()),
             Err("Chrome control is off.".into()),
-        ]
-        .into();
+        ]);
         let reply = go(&mut model, &mut tools).unwrap();
         assert!(reply.contains("Chrome control is off"), "{reply}");
     }
@@ -1207,8 +1235,7 @@ mod tests {
     #[test]
     fn a_single_error_is_fed_back() {
         let mut model = Script::new(vec![call(&[click()]), say("That control was not available.")]);
-        let mut tools = Fake::default();
-        tools.results = vec![Err("Control changed; observe again.".into())].into();
+        let mut tools = Fake::with(vec![Err("Control changed; observe again.".into())]);
         assert!(go(&mut model, &mut tools).is_ok());
         assert!(tool_messages(model.seen.last().unwrap())[0].starts_with("Error: Control changed"));
     }
@@ -1216,12 +1243,10 @@ mod tests {
     #[test]
     fn stop_output_ends_task() {
         let mut model = Script::new(vec![call(&[("ask", json!({"message":"Which file?"}))])]);
-        let mut tools = Fake::default();
-        tools.results = vec![Ok(ToolOutput {
+        let mut tools = Fake::with(vec![Ok(ToolOutput {
             stop: Some("Which file?".into()),
             ..Default::default()
-        })]
-        .into();
+        })]);
         assert_eq!(go(&mut model, &mut tools), Ok("Which file?".into()));
     }
 
@@ -1274,13 +1299,11 @@ mod tests {
             call(&[("scroll", json!({"amount":1}))]),
             say("Done"),
         ]);
-        let mut tools = Fake::default();
-        tools.results = vec![Ok(ToolOutput {
+        let mut tools = Fake::with(vec![Ok(ToolOutput {
             text: "Screenshot attached.".into(),
             image: Some("data:image/png;base64,AAAA".into()),
             ..Default::default()
-        })]
-        .into();
+        })]);
         go(&mut model, &mut tools).unwrap();
         let has_image = |messages: &[Value]| messages.iter().any(|m| m.to_string().contains("data:image/png"));
         assert!(has_image(&model.seen[1]), "the turn after the screenshot sees it");
@@ -1311,13 +1334,11 @@ mod tests {
     #[test]
     fn internal_keys_never_reach_the_model() {
         let mut model = Script::new(vec![call(&[("look", json!({}))]), say("Done")]);
-        let mut tools = Fake::default();
-        tools.results = vec![Ok(ToolOutput {
+        let mut tools = Fake::with(vec![Ok(ToolOutput {
             text: "controls".into(),
             surface: Some("screen"),
             ..Default::default()
-        })]
-        .into();
+        })]);
         go(&mut model, &mut tools).unwrap();
         assert!(model.seen.iter().flatten().all(|m| m.get("_surface").is_none()));
     }
@@ -1401,6 +1422,28 @@ mod tests {
         assert_eq!(begin_scope(&Tool::BrowserObserve, true), "previous");
         assert_eq!(begin_scope(&Tool::BrowserObserve, false), "current");
         assert_eq!(begin_scope(&Tool::BrowserScroll { amount: 3 }, false), "current");
+    }
+
+    #[test]
+    fn opening_messages_end_with_the_latest_request() {
+        let mut history: Vec<(String, String)> = (0..12)
+            .map(|i| {
+                (
+                    if i % 2 == 0 { "user" } else { "assistant" }.to_owned(),
+                    format!("turn {i}"),
+                )
+            })
+            .collect();
+        history.push(("user".into(), "open notepad".into()));
+        let messages = opening_messages(&history, "Context line");
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["content"], "Context line");
+        assert_eq!(messages.len(), 2 + 8, "only the recent turns are sent");
+        assert_eq!(messages.last().unwrap()["content"], "open notepad");
+        assert_eq!(messages.last().unwrap()["role"], "user");
+        assert!(messages
+            .iter()
+            .all(|m| ["system", "user", "assistant"].contains(&m["role"].as_str().unwrap())));
     }
 
     #[test]
