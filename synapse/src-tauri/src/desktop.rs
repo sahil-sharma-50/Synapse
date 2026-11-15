@@ -1147,6 +1147,25 @@ fn launch_chrome(url: &str) -> Result<(), String> {
     Err("Google Chrome is not installed in a standard location.".into())
 }
 
+/// Restores and raises a top-level window. Windows only allows this while
+/// Synapse holds the foreground, as when the user has just spoken to the orb.
+pub fn bring_to_front(window: u32) -> Result<(), String> {
+    let hwnd = HWND(window as usize as *mut _);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return Err("Window closed".into());
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() != hwnd {
+            return Err("Windows blocked focus".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn open_chrome(cancelled: &dyn Fn() -> bool) -> Result<u32, String> {
     if cancelled() {
         return Err("Task stopped".into());

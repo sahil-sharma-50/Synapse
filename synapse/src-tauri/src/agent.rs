@@ -370,6 +370,38 @@ fn find_control(state: &Value, kind: &str, name: &str) -> Option<usize> {
         .map(|id| id as usize)
 }
 
+/// The Chrome window showing the task page: the only one, or the one whose
+/// title mentions `hint`. Never guesses between several windows.
+fn chrome_window_for(windows: &[(u32, String)], hint: &str) -> Option<u32> {
+    let hint = hint.trim().to_lowercase();
+    if windows.len() == 1 {
+        return Some(windows[0].0);
+    }
+    if hint.is_empty() {
+        return None;
+    }
+    let matching: Vec<u32> = windows
+        .iter()
+        .filter(|(_, title)| title.to_lowercase().contains(&hint))
+        .map(|(id, _)| *id)
+        .collect();
+    (matching.len() == 1).then(|| matching[0])
+}
+
+/// What the task page's window title will mention: the search query, or the
+/// site's name ("wikipedia" for https://www.wikipedia.org/...).
+fn focus_hint(tool: &Tool) -> Option<String> {
+    match tool {
+        Tool::BrowserSearch { query, .. } => Some(query.clone()),
+        Tool::BrowserOpen { url, .. } => {
+            let host = reqwest::Url::parse(url).ok()?.host_str()?.to_lowercase();
+            let host = host.strip_prefix("www.").unwrap_or(&host);
+            host.split('.').next().map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
 fn text(text: impl Into<String>) -> Result<ToolOutput, String> {
     Ok(ToolOutput {
         text: text.into(),
@@ -506,6 +538,28 @@ impl<'a> AppToolbox<'a> {
         Ok(())
     }
 
+    /// The companion opens new tabs without raising Chrome, so a page the user
+    /// asked to see could stay hidden behind other windows. Best effort: Windows
+    /// may refuse focus, and the page is open either way.
+    fn show_chrome(&self, tool: &Tool) {
+        let Some(hint) = focus_hint(tool) else { return };
+        let Ok(all) = xcap::Window::all() else { return };
+        let windows: Vec<(u32, String)> = all
+            .iter()
+            .filter(|w| {
+                w.app_name().is_ok_and(|name| {
+                    matches!(name.to_lowercase().trim_end_matches(".exe"), "chrome" | "google chrome")
+                })
+            })
+            .filter_map(|w| Some((w.id().ok()?, w.title().ok().filter(|t| !t.is_empty())?)))
+            .collect();
+        if let Some(window) = chrome_window_for(&windows, &hint) {
+            if let Err(error) = crate::desktop::bring_to_front(window) {
+                eprintln!("[agent] could not raise Chrome: {error}");
+            }
+        }
+    }
+
     fn browser_command(&self, verb: &str, params: Value, approval: Option<&str>) -> Result<Value, String> {
         let value = self
             .bridge
@@ -568,6 +622,7 @@ impl<'a> AppToolbox<'a> {
                         this.browser_command("duplicate_tab", json!({}), None)?;
                     }
                     let value = this.browser_command("open_url", json!({"url":url}), None)?;
+                    this.show_chrome(tool);
                     text(format!("{value}\nCall browser_observe to read the page."))
                 })
             }
@@ -575,6 +630,7 @@ impl<'a> AppToolbox<'a> {
                 let description = format!("Search {engine} for {query}");
                 self.logged(&description, "Chrome", |this| {
                     let value = this.browser_command("search", json!({"query":query,"engine":engine}), None)?;
+                    this.show_chrome(tool);
                     text(format!(
                         "{value}\nThe results page is showing. Call browser_observe only if you need to read or click a result."
                     ))
@@ -1444,6 +1500,44 @@ mod tests {
         assert!(messages
             .iter()
             .all(|m| ["system", "user", "assistant"].contains(&m["role"].as_str().unwrap())));
+    }
+
+    #[test]
+    fn picks_the_chrome_window_showing_the_task_page() {
+        let one = [(7, "Inbox - Google Chrome".to_owned())];
+        assert_eq!(
+            chrome_window_for(&one, "samay raina"),
+            Some(7),
+            "a single window is the task window"
+        );
+        let two = [
+            (7, "Inbox - Google Chrome".to_owned()),
+            (9, "(23) samay raina new video - YouTube - Google Chrome".to_owned()),
+        ];
+        assert_eq!(chrome_window_for(&two, "Samay Raina new video"), Some(9));
+        assert_eq!(chrome_window_for(&two, "youtube"), Some(9));
+        assert_eq!(
+            chrome_window_for(&two, "wikipedia"),
+            None,
+            "never guess between windows"
+        );
+        assert_eq!(chrome_window_for(&[], "youtube"), None);
+        assert_eq!(chrome_window_for(&two, ""), None);
+    }
+
+    #[test]
+    fn focus_hint_comes_from_the_query_or_site() {
+        let search = Tool::BrowserSearch {
+            query: "samay raina new video".into(),
+            engine: "youtube".into(),
+        };
+        assert_eq!(focus_hint(&search).as_deref(), Some("samay raina new video"));
+        let open = Tool::BrowserOpen {
+            url: "https://www.wikipedia.org/wiki/Rust".into(),
+            new_tab: false,
+        };
+        assert_eq!(focus_hint(&open).as_deref(), Some("wikipedia"));
+        assert_eq!(focus_hint(&Tool::BrowserObserve), None);
     }
 
     #[test]
