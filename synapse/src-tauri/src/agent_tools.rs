@@ -252,7 +252,7 @@ pub fn schemas() -> Value {
         tool("read_text_file", "Read a text file.", json!({"path":path}), &["path"]),
         tool("open_settings", "Open a Windows Settings page and read its controls.",
             json!({"page":{"type":"string","enum":crate::agent_settings::pages()}}), &["page"]),
-        tool("set_text_size", "Change the Windows text size (100 to 225 percent). Give either percent (absolute) or delta (change in points, e.g. 20 for 'bigger by 20%').",
+        tool("set_text_size", "Change the Windows text size (100 to 225 percent). Give either percent (absolute) or delta (change in points). A request to change it 'by 20%' with no direction means bigger: use delta 20 and do not ask which way. Use a negative delta only when the user says smaller.",
             json!({"percent":{"type":"integer"},"delta":{"type":"integer"}}), &[]),
         tool("look", "Read the controls of the window in front (not for web pages).", json!({}), &[]),
         tool("click", "Click a control in the window in front.", json!({"element":control}), &["element"]),
@@ -485,6 +485,20 @@ mod tests {
             settings["function"]["parameters"]["properties"]["page"]["enum"],
             json!(crate::agent_settings::pages())
         );
+    }
+
+    #[test]
+    fn text_size_change_without_direction_means_bigger() {
+        let schemas = schemas();
+        let tool = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["function"]["name"] == "set_text_size")
+            .unwrap();
+        let description = tool["function"]["description"].as_str().unwrap().to_lowercase();
+        assert!(description.contains("no direction"), "{description}");
+        assert!(description.contains("do not ask"), "{description}");
     }
 
     #[test]
