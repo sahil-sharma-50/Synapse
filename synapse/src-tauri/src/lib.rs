@@ -1,4 +1,6 @@
 #[cfg(target_os = "windows")]
+mod agent;
+#[cfg(target_os = "windows")]
 mod agent_files;
 #[cfg(target_os = "windows")]
 mod agent_settings;
