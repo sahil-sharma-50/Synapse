@@ -12,6 +12,9 @@ use std::{
 };
 use tauri::{Emitter, Manager};
 
+/// The companion build this app speaks to; `chrome-extension/executor.js` must report the same.
+const COMPANION_BUILD: &str = "0.1.5";
+
 type Pending = HashMap<u64, mpsc::Sender<Result<Value, String>>>;
 #[derive(Default)]
 pub struct Bridge {
@@ -34,6 +37,49 @@ impl Bridge {
         if let Ok(mut tab) = self.last_tab.lock() {
             *tab = None;
         }
+    }
+    pub(crate) fn previous_tab(&self, conversation: &str) -> Option<u64> {
+        self.last_tab
+            .lock()
+            .ok()?
+            .as_ref()
+            .filter(|(id, _)| id == conversation)
+            .map(|(_, tab)| *tab)
+    }
+    pub(crate) fn remember_tab(&self, conversation: &str, tab: u64) {
+        if let Ok(mut slot) = self.last_tab.lock() {
+            *slot = Some((conversation.to_owned(), tab));
+        }
+    }
+    /// Starts a companion task for the unified assistant: checks the companion
+    /// build, then selects a new tab, this conversation's previous task tab, or
+    /// the active tab. `previous` falls back to `current` when there is none.
+    #[cfg(windows)]
+    pub(crate) fn begin(
+        &self,
+        generation: u64,
+        scope: &str,
+        conversation: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        self.stopped.store(0, Ordering::SeqCst);
+        match self.command(generation, "get_version", json!({}), None, cancelled) {
+            Ok(version) if version["build"] == COMPANION_BUILD => {}
+            Ok(_) => return Err("The Chrome companion is outdated. Open chrome://extensions, click Reload on Synapse Browser Companion, then retry.".into()),
+            Err(error) if error.contains("Invalid browser command") => return Err("Chrome is still running the old companion code. Open chrome://extensions, click Reload on Synapse Browser Companion, then retry.".into()),
+            Err(error) => return Err(error),
+        }
+        let previous = self.previous_tab(conversation);
+        let scope = if scope == "previous" && previous.is_none() {
+            "current"
+        } else {
+            scope
+        };
+        let started = self.command(generation, "begin_task", task_params(scope, previous)?, None, cancelled)?;
+        if let Some(tab) = started["tab"].as_u64() {
+            self.remember_tab(conversation, tab);
+        }
+        Ok(started)
     }
     pub fn connected(&self) -> bool {
         self.socket.lock().is_ok_and(|socket| socket.is_some())
@@ -716,7 +762,7 @@ fn run_inner(
     bridge.stopped.store(0, Ordering::SeqCst);
     let version = bridge.command(generation, "get_version", json!({}), None, cancelled);
     match version {
-        Ok(version) if version["build"] == "0.1.5" => {}
+        Ok(version) if version["build"] == COMPANION_BUILD => {}
         Ok(_) => return Err("Chrome companion is outdated. Open chrome://extensions, click Reload on Synapse Browser Companion, then retry.".into()),
         Err(error) if error.contains("Invalid browser command") => return Err("Chrome is still running the old companion code. Open chrome://extensions, click Reload on Synapse Browser Companion, then retry.".into()),
         Err(error) => return Err(error),

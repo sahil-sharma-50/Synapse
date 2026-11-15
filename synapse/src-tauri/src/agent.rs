@@ -330,6 +330,683 @@ impl Model for ProviderModel<'_> {
     }
 }
 
+const DECLINED: &str = "Action declined. No further steps were performed.";
+
+pub(crate) fn browser_gate(enabled: bool, connected: bool) -> Result<(), String> {
+    if !enabled {
+        Err("Chrome control is off. Turn it on in Settings → AI.".into())
+    } else if !connected {
+        Err("The Synapse Chrome companion isn't connected. Open its popup in Chrome and click Reconnect.".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Which tab the first browser tool of a run starts on. A website or search
+/// request never navigates away from a page the user already had open.
+fn begin_scope(tool: &Tool, has_previous: bool) -> &'static str {
+    match tool {
+        Tool::BrowserSearch { .. } | Tool::BrowserOpen { new_tab: true, .. } => "new",
+        Tool::BrowserOpen { .. } if !has_previous => "new",
+        _ if has_previous => "previous",
+        _ => "current",
+    }
+}
+
+/// Finds an observed control by kind and name (both case-insensitive
+/// substrings), preferring an exact name.
+fn find_control(state: &Value, kind: &str, name: &str) -> Option<usize> {
+    let lower = |value: &Value| value.as_str().unwrap_or_default().to_lowercase();
+    let matches: Vec<&Value> = state["controls"]
+        .as_array()?
+        .iter()
+        .filter(|control| lower(&control["kind"]).contains(kind) && lower(&control["name"]).contains(name))
+        .collect();
+    matches
+        .iter()
+        .find(|control| lower(&control["name"]) == name)
+        .or(matches.first())
+        .and_then(|control| control["id"].as_u64())
+        .map(|id| id as usize)
+}
+
+fn text(text: impl Into<String>) -> Result<ToolOutput, String> {
+    Ok(ToolOutput {
+        text: text.into(),
+        ..Default::default()
+    })
+}
+
+fn declined() -> Result<ToolOutput, String> {
+    Ok(ToolOutput {
+        stop: Some(DECLINED.into()),
+        ..Default::default()
+    })
+}
+
+/// The real toolbox: every tool carried out against Chrome (through the
+/// companion), Windows apps, the file system and Settings.
+struct AppToolbox<'a> {
+    app: &'a tauri::AppHandle,
+    generation: u64,
+    cancelled: &'a dyn Fn() -> bool,
+    desktop: crate::desktop::Desktop,
+    bridge: std::sync::Arc<crate::browser::Bridge>,
+    roots: Vec<std::path::PathBuf>,
+    /// Files written in this run; rewriting them needs no confirmation.
+    created: std::collections::HashSet<std::path::PathBuf>,
+    browser_started: bool,
+    /// The window the last screenshot showed; click_point is only valid there.
+    screenshot_of: Option<u32>,
+    log_id: String,
+    db: rusqlite::Connection,
+}
+
+impl<'a> AppToolbox<'a> {
+    fn new(app: &'a tauri::AppHandle, generation: u64, cancelled: &'a dyn Fn() -> bool) -> Result<Self, String> {
+        use tauri::Manager;
+        let (log_id, target) = {
+            let conversation = app.state::<crate::Conversation>();
+            let state = conversation.0.lock().map_err(|_| "Conversation unavailable")?;
+            (state.log_id.clone(), state.desktop.target.clone())
+        };
+        let mut desktop = crate::desktop::Desktop::new()?;
+        if target.is_some() {
+            desktop.set_context_target(target);
+        }
+        Ok(Self {
+            app,
+            generation,
+            cancelled,
+            desktop,
+            bridge: app.state::<std::sync::Arc<crate::browser::Bridge>>().inner().clone(),
+            roots: crate::desktop::known_search_roots(),
+            created: Default::default(),
+            browser_started: false,
+            screenshot_of: None,
+            log_id,
+            db: crate::storage::open(&crate::storage::app_path(app)?)?,
+        })
+    }
+
+    fn state(&self, state: &str) {
+        use tauri::Emitter;
+        let _ = self
+            .app
+            .emit("ai-task-state", json!({"generation":self.generation,"state":state}));
+    }
+
+    /// Asks the user to allow one action. `Ok(false)` means they declined.
+    fn confirm(&self, description: &str) -> Result<bool, String> {
+        self.state("approval");
+        let answer = crate::hybrid::confirm(self.app, description, self.cancelled);
+        self.state("acting");
+        answer
+    }
+
+    /// Runs one action with a row in the conversation's action log.
+    fn logged(
+        &mut self,
+        description: &str,
+        source: &str,
+        action: impl FnOnce(&mut Self) -> Result<ToolOutput, String>,
+    ) -> Result<ToolOutput, String> {
+        use tauri::Emitter;
+        let log = crate::ai_history::insert(&self.db, &self.log_id, "action", description, source)?;
+        let _ = self.app.emit("ai-history-changed", ());
+        let result = action(self);
+        let (detail, status) = match &result {
+            Ok(output) if output.stop.as_deref() == Some(DECLINED) => (DECLINED.to_owned(), "interrupted"),
+            Ok(output) => (output.text.chars().take(600).collect(), "complete"),
+            Err(error) if (self.cancelled)() => (error.clone(), "interrupted"),
+            Err(error) => (error.clone(), "error"),
+        };
+        crate::ai_history::update(&self.db, log, &format!("{description}\n{detail}"), status)?;
+        let _ = self.app.emit("ai-history-changed", ());
+        result
+    }
+
+    // ---- Browser ----------------------------------------------------------
+
+    fn browser_ready(&mut self, tool: &Tool) -> Result<(), String> {
+        let enabled = crate::settings::load(&crate::settings_path(self.app)?)
+            .ai
+            .browser_control;
+        if enabled && !self.bridge.connected() {
+            // Chrome may simply be closed: opening it lets the companion connect.
+            let _ = crate::desktop::open_chrome(self.cancelled);
+            for _ in 0..50 {
+                if (self.cancelled)() {
+                    return Err("Task stopped".into());
+                }
+                if self.bridge.connected() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        browser_gate(enabled, self.bridge.connected())?;
+        if !self.browser_started {
+            let scope = begin_scope(tool, self.bridge.has_previous_tab(&self.log_id));
+            self.bridge
+                .begin(self.generation, scope, &self.log_id, self.cancelled)?;
+            self.browser_started = true;
+        }
+        Ok(())
+    }
+
+    fn browser_command(&self, verb: &str, params: Value, approval: Option<&str>) -> Result<Value, String> {
+        let value = self
+            .bridge
+            .command(self.generation, verb, params, approval, self.cancelled)?;
+        if let Some(tab) = value["tab"].as_u64() {
+            self.bridge.remember_tab(&self.log_id, tab);
+        }
+        Ok(value)
+    }
+
+    /// A page action: the companion describes it and says whether it needs the
+    /// user's review (non-search submissions, closing tabs), then performs it.
+    fn browser_action(&mut self, verb: &str, params: Value) -> Result<ToolOutput, String> {
+        let review = self.browser_command("prepare", json!({"command":verb,"params":params}), None)?;
+        let description = review["description"].as_str().unwrap_or("Browser action").to_owned();
+        self.logged(&description, "Chrome", |this| {
+            let approval = if review["reviewRequired"] == true {
+                if !this.confirm(&description)? {
+                    return declined();
+                }
+                review["reviewId"].as_str()
+            } else {
+                None
+            };
+            let value = this.browser_command(verb, params, approval)?;
+            if value["taskEnded"] == true {
+                this.browser_started = false;
+                this.bridge.forget_tab();
+            }
+            text(format!("{value}\nObserve the page again before acting on it."))
+        })
+    }
+
+    fn browser(&mut self, tool: &Tool) -> Result<ToolOutput, String> {
+        self.browser_ready(tool)?;
+        match tool {
+            Tool::BrowserObserve => {
+                let observed = match self.browser_command("observe", json!({}), None) {
+                    Err(error) if error.contains("Observe again") || error.contains("changed during observation") => {
+                        self.browser_command("observe", json!({}), None)?
+                    }
+                    other => other?,
+                };
+                Ok(ToolOutput {
+                    text: observed.to_string(),
+                    surface: Some("browser"),
+                    ..Default::default()
+                })
+            }
+            Tool::BrowserTabs => text(self.browser_command("list_tabs", json!({}), None)?.to_string()),
+            Tool::BrowserOpen { url, new_tab } => {
+                let description = format!("Open {url}");
+                self.logged(&description, "Chrome", |this| {
+                    // The first browser tool already chose its tab; a later new-tab request needs its own.
+                    if *new_tab
+                        && this
+                            .browser_command("observe", json!({}), None)
+                            .is_ok_and(|p| p["url"] != "about:blank")
+                    {
+                        this.browser_command("duplicate_tab", json!({}), None)?;
+                    }
+                    let value = this.browser_command("open_url", json!({"url":url}), None)?;
+                    text(format!("{value}\nCall browser_observe to read the page."))
+                })
+            }
+            Tool::BrowserSearch { query, engine } => {
+                let description = format!("Search {engine} for {query}");
+                self.logged(&description, "Chrome", |this| {
+                    let value = this.browser_command("search", json!({"query":query,"engine":engine}), None)?;
+                    text(format!(
+                        "{value}\nThe results page is showing. Call browser_observe only if you need to read or click a result."
+                    ))
+                })
+            }
+            Tool::BrowserScroll { amount } => self.logged("Scroll the page", "Chrome", |this| {
+                text(
+                    this.browser_command("scroll", json!({"amount":(*amount).clamp(-10, 10)}), None)?
+                        .to_string(),
+                )
+            }),
+            Tool::BrowserMedia { operation } => {
+                let description = format!("Video: {operation}");
+                self.logged(&description, "Chrome", |this| {
+                    text(
+                        this.browser_command("media", json!({"operation":operation}), None)?
+                            .to_string(),
+                    )
+                })
+            }
+            Tool::BrowserNavigate { operation } => {
+                let description = format!("Page: {operation}");
+                self.logged(&description, "Chrome", |this| {
+                    text(
+                        this.browser_command("navigate", json!({"operation":operation}), None)?
+                            .to_string(),
+                    )
+                })
+            }
+            Tool::BrowserDuplicateTab => self.logged("Duplicate the tab", "Chrome", |this| {
+                text(this.browser_command("duplicate_tab", json!({}), None)?.to_string())
+            }),
+            Tool::BrowserActivateTab { tab } => self.logged("Switch tab", "Chrome", |this| {
+                text(
+                    this.browser_command("activate_tab", json!({"tab":tab}), None)?
+                        .to_string(),
+                )
+            }),
+            Tool::BrowserCloseTab { tab } => self.browser_action("close_tab", json!({"tab":tab})),
+            Tool::BrowserClick { element, snapshot } => {
+                self.browser_action("click", json!({"element":element,"snapshot":snapshot}))
+            }
+            Tool::BrowserFill {
+                element,
+                snapshot,
+                text,
+            } => self.browser_action("fill", json!({"element":element,"snapshot":snapshot,"text":text})),
+            Tool::BrowserSelect {
+                element,
+                snapshot,
+                value,
+            } => self.browser_action("select", json!({"element":element,"snapshot":snapshot,"value":value})),
+            Tool::BrowserKey { element, snapshot, key } => {
+                self.browser_action("press_key", json!({"element":element,"snapshot":snapshot,"key":key}))
+            }
+            _ => Err("Not a browser tool.".into()),
+        }
+    }
+
+    // ---- Apps and files ---------------------------------------------------
+
+    fn open_app(&mut self, name: &str, switch_only: bool) -> Result<ToolOutput, String> {
+        let lower = name.to_lowercase();
+        if !switch_only
+            && ["uninstall", "install", "setup", "remove", "reset"]
+                .iter()
+                .any(|word| lower.contains(word))
+            && !self.confirm(&format!("Open {name}"))?
+        {
+            return declined();
+        }
+        let mut candidates = self.desktop.resolve_apps(name)?;
+        if candidates.is_empty() {
+            return Err(format!("No installed or running app matches {name}."));
+        }
+        if candidates.len() > 1 {
+            let exact: Vec<_> = candidates
+                .iter()
+                .filter(|c| c.name.eq_ignore_ascii_case(name))
+                .cloned()
+                .collect();
+            if exact.len() == 1 {
+                candidates = exact;
+            } else {
+                let names: Vec<_> = candidates.iter().take(8).map(|c| c.name.as_str()).collect();
+                return Err(format!(
+                    "Several apps match {name}: {}. Use one exact name, or ask the user which.",
+                    names.join(", ")
+                ));
+            }
+        }
+        let result = self.desktop.activate_app(&candidates[0], switch_only, self.cancelled)?;
+        self.screenshot_of = None;
+        text(if result.verified {
+            format!("{}. It is now the window in front.", result.detail)
+        } else {
+            format!("{} This is unverified.", result.detail)
+        })
+    }
+
+    fn list_windows(&self) -> Result<ToolOutput, String> {
+        let windows: Vec<Value> = xcap::Window::all()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .filter(|w| w.pid().ok() != Some(std::process::id()))
+            .filter_map(|w| {
+                let title = w.title().ok().filter(|title| !title.is_empty())?;
+                Some(json!({"app":w.app_name().unwrap_or_default(),"title":title}))
+            })
+            .take(40)
+            .collect();
+        text(json!({"windows":windows}).to_string())
+    }
+
+    fn find_path(&self, name: &str, kind: Option<&str>, location: Option<&str>) -> Result<ToolOutput, String> {
+        use crate::desktop_files::{search, EntryKind, SearchLimits, SearchQuery};
+        let roots = match location {
+            Some(location) if !location.trim().is_empty() => {
+                let root = self
+                    .roots
+                    .iter()
+                    .find(|root| {
+                        root.file_name()
+                            .is_some_and(|folder| folder.to_string_lossy().eq_ignore_ascii_case(location.trim()))
+                    })
+                    .cloned();
+                vec![match root {
+                    Some(root) => root,
+                    None => crate::agent_files::resolve(&self.roots, location)?,
+                }]
+            }
+            _ => self.roots.clone(),
+        };
+        let query = SearchQuery {
+            name: name.to_owned(),
+            kind: match kind {
+                Some("file") => Some(EntryKind::File),
+                Some("folder") => Some(EntryKind::Folder),
+                _ => None,
+            },
+            extension: None,
+        };
+        let report = search(&query, &roots, SearchLimits::default(), self.cancelled)?;
+        let hits: Vec<Value> = report
+            .hits
+            .iter()
+            .map(|hit| {
+                json!({"path":hit.path.display().to_string(),
+                "kind":if hit.kind == EntryKind::File { "file" } else { "folder" },"exact_name":hit.exact})
+            })
+            .collect();
+        text(json!({"matches":hits,"search_was_partial":report.partial}).to_string())
+    }
+
+    fn open_path(&mut self, input: &str) -> Result<ToolOutput, String> {
+        // A bare folder name ("Downloads") means the folder itself.
+        let path = self
+            .roots
+            .iter()
+            .find(|root| {
+                root.file_name()
+                    .is_some_and(|folder| folder.to_string_lossy().eq_ignore_ascii_case(input.trim()))
+            })
+            .cloned()
+            .map_or_else(|| crate::agent_files::resolve(&self.roots, input), Ok)?;
+        if !path.exists() {
+            return Err(format!("{} does not exist.", path.display()));
+        }
+        let description = format!("Open {}", path.display());
+        self.logged(&description, "Windows", |this| {
+            if crate::desktop_files::open_policy(&path) == crate::desktop_files::OpenPolicy::Review
+                && !this.confirm(&format!("{description} (this file type may run a program)"))?
+            {
+                return declined();
+            }
+            let evidence = this.desktop.open_path(&path, this.cancelled)?;
+            this.screenshot_of = None;
+            text(evidence.detail)
+        })
+    }
+
+    fn write_file(&mut self, input: &str, content: &str) -> Result<ToolOutput, String> {
+        let path = crate::agent_files::resolve(&self.roots, input)?;
+        let description = format!("Write {}", path.display());
+        self.logged(&description, "Files", |this| {
+            if let Some(reason) = crate::agent_files::write_review(&path, &this.created) {
+                if !this.confirm(&format!("{description}\n{reason}."))? {
+                    return declined();
+                }
+            }
+            let written = crate::agent_files::write_file(&this.roots, input, content)?;
+            let message = format!(
+                "Wrote {} ({} bytes), verified by reading it back.",
+                written.display(),
+                content.len()
+            );
+            this.created.insert(written);
+            text(message)
+        })
+    }
+
+    // ---- Settings ---------------------------------------------------------
+
+    fn open_settings(&mut self, page: &str) -> Result<ToolOutput, String> {
+        let uri = crate::agent_settings::settings_uri(page).ok_or_else(|| {
+            format!(
+                "That settings page isn't available to me. I can open: {}.",
+                crate::agent_settings::pages().join(", ")
+            )
+        })?;
+        let description = format!("Open Settings: {page}");
+        self.logged(&description, "Windows", |this| {
+            this.desktop.open_settings(uri, this.cancelled)?;
+            this.screenshot_of = None;
+            this.settle(600)?;
+            this.look()
+        })
+    }
+
+    fn set_text_size(&mut self, percent: Option<u32>, delta: Option<i32>) -> Result<ToolOutput, String> {
+        let uri = crate::agent_settings::settings_uri(crate::agent_settings::TEXT_SIZE_PAGE)
+            .ok_or("The text size page is unavailable.")?;
+        self.logged("Change the Windows text size", "Windows", |this| {
+            this.desktop.open_settings(uri, this.cancelled)?;
+            this.screenshot_of = None;
+            // The page builds its controls a moment after the window appears.
+            let mut slider = None;
+            for _ in 0..25 {
+                this.settle(200)?;
+                if let Ok(state) = this.desktop.observe() {
+                    slider = find_control(state, "slider", "text size");
+                    if slider.is_some() {
+                        break;
+                    }
+                }
+            }
+            let slider = slider.ok_or("I couldn't find the text size slider in Settings.")?;
+            let read = |state: &Value, id: usize| -> Option<u32> {
+                state["controls"][id]["value"]
+                    .as_str()?
+                    .parse::<f64>()
+                    .ok()
+                    .map(|v| v.round() as u32)
+            };
+            let before = read(&this.desktop.state, slider).ok_or("I couldn't read the current text size.")?;
+            let (target, clamped) = crate::agent_settings::text_size_target(before, percent, delta)?;
+            let limit = match (clamped, target) {
+                (true, crate::agent_settings::TEXT_SIZE_MAX) => " That is the maximum.",
+                (true, _) => " That is the minimum.",
+                _ => "",
+            };
+            if target == before {
+                return text(format!("Text size is already {before}%.{limit}"));
+            }
+            let apply =
+                find_control(&this.desktop.state, "button", "apply").ok_or("I couldn't find the Apply button.")?;
+            this.desktop.set_value(slider, &target.to_string())?;
+            this.desktop.click(apply)?;
+            // Windows shows a "Please wait" screen while it re-renders everything.
+            let mut after = None;
+            for _ in 0..40 {
+                this.settle(500)?;
+                let Ok(state) = this.desktop.observe() else { continue };
+                let Some(id) = find_control(state, "slider", "text size") else {
+                    continue;
+                };
+                after = read(state, id);
+                if after == Some(target) {
+                    break;
+                }
+            }
+            match after {
+                Some(after) if after == target => text(format!("Text size changed from {before}% to {after}%.{limit}")),
+                Some(after) => Err(format!(
+                    "I set the slider to {target}% but Settings now shows {after}%. The change may not have applied."
+                )),
+                None => Err("I pressed Apply but couldn't read the text size back to confirm it.".into()),
+            }
+        })
+    }
+
+    // ---- Screen -----------------------------------------------------------
+
+    fn settle(&self, ms: u64) -> Result<(), String> {
+        let until = Instant::now() + std::time::Duration::from_millis(ms);
+        while Instant::now() < until {
+            if (self.cancelled)() {
+                return Err("Task stopped".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    fn look(&mut self) -> Result<ToolOutput, String> {
+        let state = self.desktop.observe()?;
+        let view = json!({"app":state["app"],"title":state["title"],"controls":state["controls"],
+            "selected_text":state["selected_text"],"explorer":state["explorer"],"other_windows":state["windows"]});
+        Ok(ToolOutput {
+            text: view.to_string(),
+            surface: Some("screen"),
+            ..Default::default()
+        })
+    }
+
+    fn screen(&mut self, tool: &Tool) -> Result<ToolOutput, String> {
+        use crate::agent_tools::{review_screen, Review, ScreenState};
+        let chrome = self.desktop.target_is_chrome();
+        if !chrome && self.desktop.state.is_null() {
+            self.desktop.observe()?;
+        }
+        let state = self.desktop.state.clone();
+        let name_of = |id: usize| state["controls"][id]["name"].as_str();
+        let control_name = match tool {
+            Tool::Click { element } | Tool::TypeText { element, .. } | Tool::SetValue { element, .. } => {
+                if !chrome && state["controls"].get(*element).is_none() {
+                    return Err("Unknown control. Look at the window again.".into());
+                }
+                name_of(*element)
+            }
+            _ => None,
+        };
+        let focused_name = state["controls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|control| control["focused"] == true && control["kind"] != "window")
+            .and_then(|control| control["name"].as_str());
+        let review = review_screen(
+            tool,
+            &ScreenState {
+                app: state["app"].as_str().unwrap_or_default(),
+                title: state["title"].as_str().unwrap_or_default(),
+                is_chrome: chrome,
+                control_name,
+                focused_name,
+            },
+        );
+        let description = match &review {
+            Review::Refuse(reason) => return Err(reason.clone()),
+            Review::Confirm(sentence) => sentence.clone(),
+            Review::Allow => match tool {
+                Tool::Click { .. } => format!("Click \"{}\"", control_name.unwrap_or_default()),
+                Tool::TypeText { .. } => format!("Type into \"{}\"", control_name.unwrap_or_default()),
+                Tool::SetValue { value, .. } => format!("Set \"{}\" to {value}", control_name.unwrap_or_default()),
+                Tool::Key { key } => format!("Press {key}"),
+                Tool::Scroll { .. } => "Scroll".into(),
+                _ => String::new(),
+            },
+        };
+        match tool {
+            Tool::Look => return self.look(),
+            Tool::Screenshot => {
+                self.desktop.focus()?;
+                let image = self.desktop.screenshot()?;
+                self.screenshot_of = self.desktop.target_id();
+                return Ok(ToolOutput {
+                    text: "Screenshot attached in the next message.".into(),
+                    image: Some(image),
+                    ..Default::default()
+                });
+            }
+            _ => {}
+        }
+        let needs_confirmation = matches!(review, Review::Confirm(_));
+        self.logged(&description, "Windows", |this| {
+            if needs_confirmation && !this.confirm(&description)? {
+                return declined();
+            }
+            let result = match tool {
+                Tool::Click { element } => this.desktop.click(*element).map(|_| "Clicked.".to_owned()),
+                Tool::TypeText { element, text } => this.desktop.type_text(*element, text).map(|_| "Typed.".to_owned()),
+                Tool::Key { key } => this.desktop.key(key).map(|_| "Key pressed.".to_owned()),
+                Tool::Scroll { amount } => this.desktop.scroll(*amount).map(|_| "Scrolled.".to_owned()),
+                Tool::SetValue { element, value } => this
+                    .desktop
+                    .set_value(*element, value)
+                    .map(|now| format!("Value is now {now}.")),
+                Tool::ClickPoint { x, y, .. } => {
+                    if this.screenshot_of.is_none() || this.screenshot_of != this.desktop.target_id() {
+                        return Err("Take a screenshot of this window first.".into());
+                    }
+                    this.screenshot_of = None;
+                    this.desktop.click_point(*x, *y).map(|_| "Clicked.".to_owned())
+                }
+                _ => Err("Not a screen tool.".into()),
+            }?;
+            this.settle(150)?;
+            text(format!("{result} Look again to see the effect."))
+        })
+    }
+}
+
+impl Toolbox for AppToolbox<'_> {
+    fn call(&mut self, tool: &Tool) -> Result<ToolOutput, String> {
+        self.state("acting");
+        if tool.is_browser() {
+            return self.browser(tool);
+        }
+        if tool.is_screen() {
+            return self.screen(tool);
+        }
+        match tool {
+            Tool::OpenApp { name } => {
+                let description = format!("Open {name}");
+                self.logged(&description, "Windows", |this| this.open_app(name, false))
+            }
+            Tool::SwitchApp { name } => {
+                let description = format!("Switch to {name}");
+                self.logged(&description, "Windows", |this| this.open_app(name, true))
+            }
+            Tool::ListWindows => self.list_windows(),
+            Tool::FindPath { name, kind, location } => self.find_path(name, kind.as_deref(), location.as_deref()),
+            Tool::OpenPath { path } => self.open_path(path),
+            Tool::CreateFolder { path } => {
+                let description = format!("Create folder {path}");
+                self.logged(&description, "Files", |this| {
+                    let made = crate::agent_files::create_folder(&this.roots, path)?;
+                    text(format!("Folder ready: {}", made.display()))
+                })
+            }
+            Tool::WriteFile { path, content } => self.write_file(path, content),
+            Tool::ReadTextFile { path } => text(crate::agent_files::read_text_file(&self.roots, path)?),
+            Tool::OpenSettings { page } => self.open_settings(page),
+            Tool::SetTextSize { percent, delta } => self.set_text_size(*percent, *delta),
+            Tool::Ask { message } => Ok(ToolOutput {
+                stop: Some(message.clone()),
+                ..Default::default()
+            }),
+            _ => Err("Unsupported tool.".into()),
+        }
+    }
+}
+
+impl Drop for AppToolbox<'_> {
+    fn drop(&mut self) {
+        // Ends the companion task so Chrome's debugging indicator goes away.
+        if self.browser_started {
+            self.bridge.stop(self.generation);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,6 +1356,51 @@ mod tests {
         assert_eq!(router["tool_choice"], "auto");
         assert_eq!(router["model"], "openai/gpt-6.1-terra");
         assert_eq!(router["messages"], json!(messages));
+    }
+
+    #[test]
+    fn browser_gate_messages() {
+        assert!(browser_gate(false, false).is_err_and(|e| e.contains("Settings → AI")));
+        assert!(browser_gate(false, true).is_err_and(|e| e.contains("Settings → AI")));
+        assert!(browser_gate(true, false).is_err_and(|e| e.contains("Reconnect")));
+        assert_eq!(browser_gate(true, true), Ok(()));
+    }
+
+    #[test]
+    fn text_size_slider_is_found_by_kind_and_name() {
+        let state = json!({"controls":[
+            {"id":0,"kind":"text","name":"Text size"},
+            {"id":26,"kind":"slider","name":"Text size","value":"100","min":100.0,"max":225.0},
+            {"id":27,"kind":"button","name":"Apply"},
+            {"id":28,"kind":"button","name":"Apply changes later"}]});
+        assert_eq!(find_control(&state, "slider", "text size"), Some(26));
+        assert_eq!(
+            find_control(&state, "button", "apply"),
+            Some(27),
+            "an exact name wins over a longer one"
+        );
+        assert_eq!(find_control(&state, "slider", "brightness"), None);
+        assert_eq!(find_control(&json!({}), "slider", "text size"), None);
+    }
+
+    #[test]
+    fn begin_scope_choice() {
+        let open = |new_tab| Tool::BrowserOpen {
+            url: "https://example.com".into(),
+            new_tab,
+        };
+        let search = Tool::BrowserSearch {
+            query: "q".into(),
+            engine: "youtube".into(),
+        };
+        assert_eq!(begin_scope(&search, true), "new");
+        assert_eq!(begin_scope(&open(true), true), "new");
+        // A website request never navigates away from a page the user had open.
+        assert_eq!(begin_scope(&open(false), false), "new");
+        assert_eq!(begin_scope(&open(false), true), "previous");
+        assert_eq!(begin_scope(&Tool::BrowserObserve, true), "previous");
+        assert_eq!(begin_scope(&Tool::BrowserObserve, false), "current");
+        assert_eq!(begin_scope(&Tool::BrowserScroll { amount: 3 }, false), "current");
     }
 
     #[test]
