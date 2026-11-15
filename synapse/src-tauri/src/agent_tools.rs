@@ -4,67 +4,270 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Tool {
-    BrowserOpen { url: String, new_tab: bool },
-    BrowserSearch { query: String, engine: String },
+    BrowserOpen {
+        url: String,
+        #[serde(default)]
+        new_tab: bool,
+    },
+    BrowserSearch {
+        query: String,
+        engine: String,
+    },
     BrowserObserve,
-    BrowserClick { element: String, snapshot: u64 },
-    BrowserFill { element: String, snapshot: u64, text: String },
-    BrowserSelect { element: String, snapshot: u64, value: String },
-    BrowserKey { element: String, snapshot: u64, key: String },
-    BrowserScroll { amount: i32 },
-    BrowserMedia { operation: String },
-    BrowserNavigate { operation: String },
+    BrowserClick {
+        element: String,
+        snapshot: u64,
+    },
+    BrowserFill {
+        element: String,
+        snapshot: u64,
+        text: String,
+    },
+    BrowserSelect {
+        element: String,
+        snapshot: u64,
+        value: String,
+    },
+    BrowserKey {
+        element: String,
+        snapshot: u64,
+        key: String,
+    },
+    BrowserScroll {
+        amount: i32,
+    },
+    BrowserMedia {
+        operation: String,
+    },
+    BrowserNavigate {
+        operation: String,
+    },
     BrowserTabs,
-    BrowserActivateTab { tab: u64 },
-    BrowserCloseTab { tab: u64 },
+    BrowserActivateTab {
+        tab: u64,
+    },
+    BrowserCloseTab {
+        tab: u64,
+    },
     BrowserDuplicateTab,
-    OpenApp { name: String },
-    SwitchApp { name: String },
+    OpenApp {
+        name: String,
+    },
+    SwitchApp {
+        name: String,
+    },
     ListWindows,
-    FindPath { name: String, kind: Option<String>, location: Option<String> },
-    OpenPath { path: String },
-    CreateFolder { path: String },
-    WriteFile { path: String, content: String },
-    ReadTextFile { path: String },
-    OpenSettings { page: String },
-    SetTextSize { percent: Option<u32>, delta: Option<i32> },
+    FindPath {
+        name: String,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        location: Option<String>,
+    },
+    OpenPath {
+        path: String,
+    },
+    CreateFolder {
+        path: String,
+    },
+    WriteFile {
+        path: String,
+        content: String,
+    },
+    ReadTextFile {
+        path: String,
+    },
+    OpenSettings {
+        page: String,
+    },
+    SetTextSize {
+        #[serde(default)]
+        percent: Option<u32>,
+        #[serde(default)]
+        delta: Option<i32>,
+    },
     Look,
-    Click { element: usize },
-    TypeText { element: usize, text: String },
-    Key { key: String },
-    Scroll { amount: i32 },
-    SetValue { element: usize, value: String },
+    Click {
+        element: usize,
+    },
+    TypeText {
+        element: usize,
+        text: String,
+    },
+    Key {
+        key: String,
+    },
+    Scroll {
+        amount: i32,
+    },
+    SetValue {
+        element: usize,
+        value: String,
+    },
     Screenshot,
-    ClickPoint { x: f64, y: f64, target: String },
-    Ask { message: String },
+    ClickPoint {
+        x: f64,
+        y: f64,
+        target: String,
+    },
+    Ask {
+        message: String,
+    },
 }
 
 impl Tool {
     pub fn name(&self) -> &'static str {
-        todo!()
+        match self {
+            Tool::BrowserOpen { .. } => "browser_open",
+            Tool::BrowserSearch { .. } => "browser_search",
+            Tool::BrowserObserve => "browser_observe",
+            Tool::BrowserClick { .. } => "browser_click",
+            Tool::BrowserFill { .. } => "browser_fill",
+            Tool::BrowserSelect { .. } => "browser_select",
+            Tool::BrowserKey { .. } => "browser_key",
+            Tool::BrowserScroll { .. } => "browser_scroll",
+            Tool::BrowserMedia { .. } => "browser_media",
+            Tool::BrowserNavigate { .. } => "browser_navigate",
+            Tool::BrowserTabs => "browser_tabs",
+            Tool::BrowserActivateTab { .. } => "browser_activate_tab",
+            Tool::BrowserCloseTab { .. } => "browser_close_tab",
+            Tool::BrowserDuplicateTab => "browser_duplicate_tab",
+            Tool::OpenApp { .. } => "open_app",
+            Tool::SwitchApp { .. } => "switch_app",
+            Tool::ListWindows => "list_windows",
+            Tool::FindPath { .. } => "find_path",
+            Tool::OpenPath { .. } => "open_path",
+            Tool::CreateFolder { .. } => "create_folder",
+            Tool::WriteFile { .. } => "write_file",
+            Tool::ReadTextFile { .. } => "read_text_file",
+            Tool::OpenSettings { .. } => "open_settings",
+            Tool::SetTextSize { .. } => "set_text_size",
+            Tool::Look => "look",
+            Tool::Click { .. } => "click",
+            Tool::TypeText { .. } => "type_text",
+            Tool::Key { .. } => "key",
+            Tool::Scroll { .. } => "scroll",
+            Tool::SetValue { .. } => "set_value",
+            Tool::Screenshot => "screenshot",
+            Tool::ClickPoint { .. } => "click_point",
+            Tool::Ask { .. } => "ask",
+        }
     }
     pub fn is_browser(&self) -> bool {
-        todo!()
+        self.name().starts_with("browser_")
     }
+    /// Tools that read or drive whatever window is in front.
     pub fn is_screen(&self) -> bool {
-        todo!()
+        matches!(
+            self,
+            Tool::Look
+                | Tool::Click { .. }
+                | Tool::TypeText { .. }
+                | Tool::Key { .. }
+                | Tool::Scroll { .. }
+                | Tool::SetValue { .. }
+                | Tool::Screenshot
+                | Tool::ClickPoint { .. }
+        )
     }
     pub fn is_read_only(&self) -> bool {
-        todo!()
+        matches!(
+            self,
+            Tool::BrowserObserve
+                | Tool::BrowserTabs
+                | Tool::ListWindows
+                | Tool::FindPath { .. }
+                | Tool::ReadTextFile { .. }
+                | Tool::Look
+                | Tool::Screenshot
+        )
     }
 }
 
+/// Parses one model tool call. Unknown tools, unknown fields and wrong types
+/// are all errors the loop feeds back to the model.
 pub fn parse(name: &str, arguments: &str) -> Result<Tool, String> {
-    let _ = (name, arguments);
-    todo!()
+    let arguments = if arguments.trim().is_empty() { "{}" } else { arguments };
+    let mut value: Value = serde_json::from_str(arguments).map_err(|e| format!("arguments are not JSON: {e}"))?;
+    let object = value.as_object_mut().ok_or("arguments must be a JSON object")?;
+    if object.contains_key("tool") {
+        return Err("unknown field `tool`".into());
+    }
+    object.insert("tool".into(), json!(name));
+    serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({"type":"function","function":{"name":name,"description":description,
+        "parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}})
+}
+
+/// The OpenAI-style `tools` array, one entry per `Tool` variant.
 pub fn schemas() -> Value {
-    todo!()
+    let element =
+        json!({"type":"string","description":"Element reference from the latest browser_observe, exactly as given."});
+    let snapshot = json!({"type":"integer","description":"The snapshot number from that same browser_observe."});
+    let control = json!({"type":"integer","description":"Control id from the latest look."});
+    let path = json!({"type":"string","description":"Path starting with Desktop, Documents or Downloads, e.g. Desktop/testing/index.html."});
+    json!([
+        tool("browser_open", "Open a website in Chrome. Use a full https:// URL.",
+            json!({"url":{"type":"string"},"new_tab":{"type":"boolean","description":"True to open in a new tab instead of the task tab."}}), &["url"]),
+        tool("browser_search", "Search Google or YouTube directly and show the results page. Prefer this over typing into a site's search box.",
+            json!({"query":{"type":"string"},"engine":{"type":"string","enum":["google","youtube"]}}), &["query","engine"]),
+        tool("browser_observe", "Read the current web page: title, URL, visible text and the controls you can act on.", json!({}), &[]),
+        tool("browser_click", "Click a control on the web page.", json!({"element":element,"snapshot":snapshot}), &["element","snapshot"]),
+        tool("browser_fill", "Replace the text of an editable field on the web page.",
+            json!({"element":element,"snapshot":snapshot,"text":{"type":"string"}}), &["element","snapshot","text"]),
+        tool("browser_select", "Choose an option in a dropdown on the web page.",
+            json!({"element":element,"snapshot":snapshot,"value":{"type":"string","description":"A listed option value."}}), &["element","snapshot","value"]),
+        tool("browser_key", "Press a key on a web page control.",
+            json!({"element":element,"snapshot":snapshot,"key":{"type":"string","enum":["enter","tab","escape","up","down","left","right","backspace"]}}), &["element","snapshot","key"]),
+        tool("browser_scroll", "Scroll the web page. Positive is down, negative is up, at most 10.", json!({"amount":{"type":"integer"}}), &["amount"]),
+        tool("browser_media", "Play or pause the video on the page. The result says whether playback was verified.",
+            json!({"operation":{"type":"string","enum":["play","pause"]}}), &["operation"]),
+        tool("browser_navigate", "Go back, forward, or reload the page.",
+            json!({"operation":{"type":"string","enum":["back","forward","reload"]}}), &["operation"]),
+        tool("browser_tabs", "List the open Chrome tabs.", json!({}), &[]),
+        tool("browser_activate_tab", "Switch to a tab from browser_tabs.", json!({"tab":{"type":"integer"}}), &["tab"]),
+        tool("browser_close_tab", "Close a tab from browser_tabs.", json!({"tab":{"type":"integer"}}), &["tab"]),
+        tool("browser_duplicate_tab", "Duplicate the current tab.", json!({}), &[]),
+        tool("open_app", "Open an installed Windows app, or bring it to the front if it is running.", json!({"name":{"type":"string"}}), &["name"]),
+        tool("switch_app", "Bring an app that is already running to the front. Never launches.", json!({"name":{"type":"string"}}), &["name"]),
+        tool("list_windows", "List the open windows.", json!({}), &[]),
+        tool("find_path", "Find files or folders by name in Desktop, Documents and Downloads.",
+            json!({"name":{"type":"string","description":"Words from the file or folder name."},
+                "kind":{"type":"string","enum":["file","folder"]},
+                "location":{"type":"string","description":"Optional folder to search, starting with Desktop, Documents or Downloads."}}), &["name"]),
+        tool("open_path", "Open a file or folder with its default app.", json!({"path":path}), &["path"]),
+        tool("create_folder", "Create a folder (and any missing parent folders).", json!({"path":path}), &["path"]),
+        tool("write_file", "Create a text file with the given content, or replace a file you created earlier in this task.",
+            json!({"path":path,"content":{"type":"string","description":"The complete file content."}}), &["path","content"]),
+        tool("read_text_file", "Read a text file.", json!({"path":path}), &["path"]),
+        tool("open_settings", "Open a Windows Settings page and read its controls.",
+            json!({"page":{"type":"string","enum":crate::agent_settings::pages()}}), &["page"]),
+        tool("set_text_size", "Change the Windows text size (100 to 225 percent). Give either percent (absolute) or delta (change in points, e.g. 20 for 'bigger by 20%').",
+            json!({"percent":{"type":"integer"},"delta":{"type":"integer"}}), &[]),
+        tool("look", "Read the controls of the window in front (not for web pages).", json!({}), &[]),
+        tool("click", "Click a control in the window in front.", json!({"element":control}), &["element"]),
+        tool("type_text", "Replace the text of an editable control in the window in front.",
+            json!({"element":control,"text":{"type":"string"}}), &["element","text"]),
+        tool("key", "Press a key in the window in front.",
+            json!({"key":{"type":"string","enum":["enter","tab","escape","up","down","left","right","backspace","f5","ctrl+l","ctrl+t","ctrl+w","ctrl+a","ctrl+s"]}}), &["key"]),
+        tool("scroll", "Scroll the window in front. Positive is down, negative is up.", json!({"amount":{"type":"integer"}}), &["amount"]),
+        tool("set_value", "Set a slider (number), switch (on/off) or value field in the window in front.",
+            json!({"element":control,"value":{"type":"string"}}), &["element","value"]),
+        tool("screenshot", "Take a picture of the window in front. Only when look does not show what you need.", json!({}), &[]),
+        tool("click_point", "Click a point on the last screenshot, as fractions of its width and height.",
+            json!({"x":{"type":"number"},"y":{"type":"number"},"target":{"type":"string","description":"What is at that point and what clicking it does."}}), &["x","y","target"]),
+        tool("ask", "Ask the user a question, or hand a step over to them (passwords, payments, CAPTCHAs, security prompts). Ends your turn.",
+            json!({"message":{"type":"string"}}), &["message"]),
+    ])
 }
 
+/// What the Rust side knows about the window a screen tool is aimed at.
 pub struct ScreenState<'a> {
     pub app: &'a str,
     pub title: &'a str,
@@ -76,10 +279,12 @@ pub struct ScreenState<'a> {
 #[derive(Debug, PartialEq)]
 pub enum Review {
     Allow,
+    /// Ask the user first; the string is the sentence shown to them.
     Confirm(String),
     Refuse(String),
 }
 
+/// Sections of the Settings app the assistant may only enter with the user's say-so.
 pub const SETTINGS_GUARDED: [&str; 7] = [
     "accounts",
     "privacy & security",
@@ -90,9 +295,68 @@ pub const SETTINGS_GUARDED: [&str; 7] = [
     "for developers",
 ];
 
+const PROTECTED_CONTEXTS: [&str; 10] = [
+    "terminal",
+    "powershell",
+    "command prompt",
+    "registry",
+    "security",
+    "password",
+    "payment",
+    "administrator",
+    "devtools",
+    "developer tools",
+];
+
+/// The review policy for tools that act on the window in front. Enforced in
+/// Rust so that it holds whatever the model decides.
 pub fn review_screen(tool: &Tool, state: &ScreenState) -> Review {
-    let _ = (tool, state);
-    todo!()
+    if !tool.is_screen() {
+        return Review::Allow;
+    }
+    if state.is_chrome {
+        return Review::Refuse("Web pages are controlled through the Chrome companion. Use the browser tools.".into());
+    }
+    let place = if state.title.is_empty() { state.app } else { state.title };
+    let name = state.control_name.unwrap_or_default();
+    let sentence = match tool {
+        Tool::Click { .. } if name.is_empty() => format!("Click an unnamed control in {place}"),
+        Tool::Click { .. } => format!("Click \"{name}\" in {place}"),
+        Tool::SetValue { value, .. } => format!("Set \"{name}\" to {value} in {place}"),
+        Tool::TypeText { .. } => format!("Type into \"{name}\" in {place}"),
+        Tool::Key { key } => match state.focused_name {
+            Some(focused) if !focused.is_empty() => format!("Press {key} on \"{focused}\" in {place}"),
+            _ => format!("Press {key} in {place}"),
+        },
+        Tool::ClickPoint { target, .. } => format!("Click on the screen at: {target} in {place}"),
+        _ => String::new(),
+    };
+    let context = format!("{} {}", state.app, state.title).to_lowercase();
+    if PROTECTED_CONTEXTS.iter().any(|word| context.contains(word)) {
+        return match tool {
+            Tool::Look | Tool::Scroll { .. } | Tool::Screenshot => Review::Allow,
+            _ => Review::Confirm(sentence),
+        };
+    }
+    let guarded = |label: &str| {
+        let lower = label.to_lowercase();
+        crate::hybrid::consequential_label(label) || SETTINGS_GUARDED.iter().any(|section| lower.contains(section))
+    };
+    let confirm = match tool {
+        Tool::ClickPoint { .. } => true,
+        Tool::Click { .. } | Tool::SetValue { .. } => name.is_empty() || guarded(name),
+        Tool::TypeText { text, .. } => {
+            let text = text.to_lowercase();
+            guarded(name) || text.contains("javascript:") || text.contains("data:")
+        }
+        Tool::Key { key } => key == "enter" && state.focused_name.is_some_and(crate::hybrid::consequential_label),
+        _ => false,
+    };
+    if confirm {
+        Review::Confirm(sentence)
+    } else {
+        Review::Allow
+    }
 }
 
 #[cfg(test)]
@@ -161,7 +425,10 @@ mod tests {
             })
         );
         assert_eq!(
-            parse("browser_search", r#"{"query":"samay raina new video","engine":"youtube"}"#),
+            parse(
+                "browser_search",
+                r#"{"query":"samay raina new video","engine":"youtube"}"#
+            ),
             Ok(Tool::BrowserSearch {
                 query: "samay raina new video".into(),
                 engine: "youtube".into()
@@ -223,7 +490,9 @@ mod tests {
     fn screen_tools_refuse_chrome() {
         let mut state = screen("Google Chrome", "YouTube - Google Chrome", Some("Search"));
         state.is_chrome = true;
-        assert!(matches!(review_screen(&Tool::Click { element: 0 }, &state), Review::Refuse(m) if m.contains("browser tools")));
+        assert!(
+            matches!(review_screen(&Tool::Click { element: 0 }, &state), Review::Refuse(m) if m.contains("browser tools"))
+        );
         assert!(matches!(review_screen(&Tool::Look, &state), Review::Refuse(_)));
         assert!(matches!(review_screen(&Tool::Screenshot, &state), Review::Refuse(_)));
     }
@@ -233,22 +502,37 @@ mod tests {
         let click = Tool::Click { element: 0 };
         for guarded in ["Windows Update", "Accounts", "Privacy & security", "Recovery"] {
             let state = screen("Settings", "Settings", Some(guarded));
-            assert!(matches!(review_screen(&click, &state), Review::Confirm(m) if m.contains(guarded)), "{guarded}");
+            assert!(
+                matches!(review_screen(&click, &state), Review::Confirm(m) if m.contains(guarded)),
+                "{guarded}"
+            );
         }
-        assert_eq!(review_screen(&click, &screen("Settings", "Settings", Some("Display"))), Review::Allow);
+        assert_eq!(
+            review_screen(&click, &screen("Settings", "Settings", Some("Display"))),
+            Review::Allow
+        );
         let slider = Tool::SetValue {
             element: 0,
             value: "120".into(),
         };
-        assert_eq!(review_screen(&slider, &screen("Settings", "Settings", Some("Text size"))), Review::Allow);
-        assert_eq!(review_screen(&click, &screen("Settings", "Settings", Some("Apply"))), Review::Allow);
+        assert_eq!(
+            review_screen(&slider, &screen("Settings", "Settings", Some("Text size"))),
+            Review::Allow
+        );
+        assert_eq!(
+            review_screen(&click, &screen("Settings", "Settings", Some("Apply"))),
+            Review::Allow
+        );
     }
 
     #[test]
     fn consequential_and_protected_contexts_confirm() {
         let click = Tool::Click { element: 0 };
         let notepad = |control| screen("Notepad", "Untitled - Notepad", control);
-        assert!(matches!(review_screen(&click, &notepad(Some("Delete"))), Review::Confirm(_)));
+        assert!(matches!(
+            review_screen(&click, &notepad(Some("Delete"))),
+            Review::Confirm(_)
+        ));
         assert!(matches!(review_screen(&click, &notepad(Some(""))), Review::Confirm(_)));
         assert!(matches!(review_screen(&click, &notepad(None)), Review::Confirm(_)));
         assert_eq!(review_screen(&click, &notepad(Some("File"))), Review::Allow);
@@ -275,11 +559,16 @@ mod tests {
             element: 0,
             text: "javascript:alert(1)".into(),
         };
-        assert!(matches!(review_screen(&script, &notepad(Some("Address"))), Review::Confirm(_)));
+        assert!(matches!(
+            review_screen(&script, &notepad(Some("Address"))),
+            Review::Confirm(_)
+        ));
         let plain = Tool::TypeText {
             element: 0,
             text: "hello".into(),
         };
         assert_eq!(review_screen(&plain, &notepad(Some("Text editor"))), Review::Allow);
+        // Plain documents often expose an unnamed edit area; typing there is routine.
+        assert_eq!(review_screen(&plain, &notepad(Some(""))), Review::Allow);
     }
 }

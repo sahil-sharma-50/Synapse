@@ -2,6 +2,8 @@
 mod agent_files;
 #[cfg(target_os = "windows")]
 mod agent_settings;
+#[cfg(target_os = "windows")]
+mod agent_tools;
 mod ai;
 mod ai_history;
 mod ai_usage;

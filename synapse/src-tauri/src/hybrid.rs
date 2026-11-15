@@ -780,7 +780,7 @@ fn needs_confirmation(action: &Action, state: &Value) -> bool {
     }
 }
 
-fn consequential_label(label: &str) -> bool {
+pub(crate) fn consequential_label(label: &str) -> bool {
     let words = label
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
