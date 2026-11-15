@@ -407,7 +407,8 @@ impl Desktop {
                     {
                         let mut control = json!({"id":self.elements.len(), "name":name.chars().take(180).collect::<String>(),
                             "kind":kind,"focused":element.CurrentHasKeyboardFocus().is_ok_and(|b| b.as_bool()),
-                            "value":value.chars().take(1200).collect::<String>()});
+                            "value":value.chars().take(1200).collect::<String>(),
+                            "control_type":control_type.map(|t| t.0)});
                         // Sliders and switches report their state so a setting can be read before and after a change.
                         if let Ok(range) =
                             element.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)

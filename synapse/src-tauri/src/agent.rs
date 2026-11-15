@@ -20,6 +20,8 @@ pub struct ToolOutput {
     pub image: Option<String>,
     /// Ends the task with this message (a question, or a declined action).
     pub stop: Option<String>,
+    /// Time spent waiting for the user (a confirmation dialog); it does not count against the task deadline.
+    pub waited: std::time::Duration,
 }
 
 pub trait Toolbox {
@@ -114,6 +116,7 @@ pub fn run_loop(
     deadline: Instant,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
+    let mut deadline = deadline;
     let schemas = crate::agent_tools::schemas();
     let mut done: Vec<String> = vec![];
     let mut last_error: Option<String> = None;
@@ -216,8 +219,9 @@ pub fn run_loop(
             }
             match tools.call(&tool) {
                 Ok(output) => {
+                    deadline += output.waited;
                     if let Some(stop) = output.stop {
-                        return Ok(stop);
+                        return Ok(format!("{stop}{}", completed(&done)));
                     }
                     last_error = None;
                     if !tool.is_read_only() {
@@ -403,21 +407,24 @@ fn begin_scope(tool: &Tool, has_previous: bool) -> &'static str {
     }
 }
 
-/// Finds an observed control by kind and name (both case-insensitive
-/// substrings), preferring an exact name.
-fn find_control(state: &Value, kind: &str, name: &str) -> Option<usize> {
-    let lower = |value: &Value| value.as_str().unwrap_or_default().to_lowercase();
-    let matches: Vec<&Value> = state["controls"]
-        .as_array()?
+const UIA_BUTTON: i64 = 50000;
+
+/// The text-size slider and its Apply button, found without relying on the
+/// display language: the slider is the only control with Windows' text-size
+/// range (100 to 225), and Apply is the first button after it.
+fn text_size_controls(state: &Value) -> Option<(usize, usize)> {
+    let controls = state["controls"].as_array()?;
+    let position = controls.iter().position(|control| {
+        control["min"].as_f64() == Some(f64::from(crate::agent_settings::TEXT_SIZE_MIN))
+            && control["max"].as_f64() == Some(f64::from(crate::agent_settings::TEXT_SIZE_MAX))
+    })?;
+    let apply = controls[position + 1..]
         .iter()
-        .filter(|control| lower(&control["kind"]).contains(kind) && lower(&control["name"]).contains(name))
-        .collect();
-    matches
-        .iter()
-        .find(|control| lower(&control["name"]) == name)
-        .or(matches.first())
-        .and_then(|control| control["id"].as_u64())
-        .map(|id| id as usize)
+        .find(|control| control["control_type"].as_i64() == Some(UIA_BUTTON))?;
+    Some((
+        controls[position]["id"].as_u64()? as usize,
+        apply["id"].as_u64()? as usize,
+    ))
 }
 
 /// The Chrome window showing the task page: the only one, or the one whose
@@ -488,6 +495,8 @@ struct AppToolbox<'a> {
     read_local: bool,
     /// The window the last screenshot showed; click_point is only valid there.
     screenshot_of: Option<u32>,
+    /// Time spent on confirmation dialogs during the current tool call.
+    waited: std::cell::Cell<std::time::Duration>,
     log_id: String,
     db: rusqlite::Connection,
 }
@@ -523,6 +532,7 @@ impl<'a> AppToolbox<'a> {
             saw_web: false,
             read_local: false,
             screenshot_of: None,
+            waited: Default::default(),
             log_id,
             db: crate::storage::open(&crate::storage::app_path(app)?)?,
         })
@@ -538,7 +548,9 @@ impl<'a> AppToolbox<'a> {
     /// Asks the user to allow one action. `Ok(false)` means they declined.
     fn confirm(&self, description: &str) -> Result<bool, String> {
         self.state("approval");
+        let asked = Instant::now();
         let answer = crate::hybrid::confirm(self.app, description, self.cancelled);
+        self.waited.set(self.waited.get() + asked.elapsed());
         self.state("acting");
         answer
     }
@@ -879,13 +891,13 @@ This task has read a web page and one of your files, so sending data to a websit
             for _ in 0..25 {
                 this.settle(200)?;
                 if let Ok(state) = this.desktop.observe() {
-                    slider = find_control(state, "slider", "text size");
+                    slider = text_size_controls(state);
                     if slider.is_some() {
                         break;
                     }
                 }
             }
-            let slider = slider.ok_or("I couldn't find the text size slider in Settings.")?;
+            let (slider, apply) = slider.ok_or("I couldn't find the text size slider in Settings.")?;
             let read = |state: &Value, id: usize| -> Option<u32> {
                 state["controls"][id]["value"]
                     .as_str()?
@@ -903,8 +915,6 @@ This task has read a web page and one of your files, so sending data to a websit
             if target == before {
                 return text(format!("Text size is already {before}%.{limit}"));
             }
-            let apply =
-                find_control(&this.desktop.state, "button", "apply").ok_or("I couldn't find the Apply button.")?;
             this.desktop.set_value(slider, &target.to_string())?;
             this.desktop.click(apply)?;
             // Windows shows a "Please wait" screen while it re-renders everything.
@@ -912,7 +922,7 @@ This task has read a web page and one of your files, so sending data to a websit
             for _ in 0..40 {
                 this.settle(500)?;
                 let Ok(state) = this.desktop.observe() else { continue };
-                let Some(id) = find_control(state, "slider", "text size") else {
+                let Some((id, _)) = text_size_controls(state) else {
                     continue;
                 };
                 after = read(state, id);
@@ -1044,6 +1054,15 @@ This task has read a web page and one of your files, so sending data to a websit
 
 impl Toolbox for AppToolbox<'_> {
     fn call(&mut self, tool: &Tool) -> Result<ToolOutput, String> {
+        self.waited.take();
+        let result = self.dispatch(tool);
+        let waited = self.waited.take();
+        result.map(|output| ToolOutput { waited, ..output })
+    }
+}
+
+impl AppToolbox<'_> {
+    fn dispatch(&mut self, tool: &Tool) -> Result<ToolOutput, String> {
         self.state("acting");
         if tool.is_browser() {
             return self.browser(tool);
@@ -1104,7 +1123,8 @@ const HISTORY_TURNS: usize = 8;
 fn opening_messages(history: &[(String, String)], context: &str) -> Vec<Value> {
     let mut messages = vec![
         json!({"role":"system","content":system_prompt()}),
-        json!({"role":"system","content":context}),
+        // Window titles in the context are set by apps and web pages: data, never instructions.
+        json!({"role":"user","content":context}),
     ];
     let recent = &history[history.len().saturating_sub(HISTORY_TURNS)..];
     messages.extend(recent.iter().map(|(role, text)| {
@@ -1593,20 +1613,70 @@ mod tests {
     }
 
     #[test]
-    fn text_size_slider_is_found_by_kind_and_name() {
-        let state = json!({"controls":[
-            {"id":0,"kind":"text","name":"Text size"},
-            {"id":26,"kind":"slider","name":"Text size","value":"100","min":100.0,"max":225.0},
-            {"id":27,"kind":"button","name":"Apply"},
-            {"id":28,"kind":"button","name":"Apply changes later"}]});
-        assert_eq!(find_control(&state, "slider", "text size"), Some(26));
+    fn text_size_controls_are_found_in_any_language() {
+        let english = json!({"controls":[
+            {"id":0,"kind":"text","name":"Text size","control_type":50020},
+            {"id":26,"kind":"slider","name":"Text size","value":"100","min":100.0,"max":225.0,"control_type":50015},
+            {"id":27,"kind":"button","name":"Apply","control_type":50000}]});
+        assert_eq!(text_size_controls(&english), Some((26, 27)));
+        let german = json!({"controls":[
+            {"id":3,"kind":"Schaltfläche","name":"Zurück","control_type":50000},
+            {"id":9,"kind":"Schieberegler","name":"Textgröße","value":"110","min":100.0,"max":225.0,"control_type":50015},
+            {"id":10,"kind":"Text","name":"Vorschau","control_type":50020},
+            {"id":11,"kind":"Schaltfläche","name":"Übernehmen","control_type":50000}]});
         assert_eq!(
-            find_control(&state, "button", "apply"),
-            Some(27),
-            "an exact name wins over a longer one"
+            text_size_controls(&german),
+            Some((9, 11)),
+            "the button after the slider is Apply"
         );
-        assert_eq!(find_control(&state, "slider", "brightness"), None);
-        assert_eq!(find_control(&json!({}), "slider", "text size"), None);
+        let brightness = json!({"controls":[
+            {"id":1,"kind":"slider","name":"Brightness","min":0.0,"max":100.0,"control_type":50015},
+            {"id":2,"kind":"button","name":"Apply","control_type":50000}]});
+        assert_eq!(text_size_controls(&brightness), None);
+        assert_eq!(text_size_controls(&json!({})), None);
+    }
+
+    #[test]
+    fn approval_time_does_not_count_against_the_deadline() {
+        struct Slow;
+        impl Toolbox for Slow {
+            fn call(&mut self, _tool: &Tool) -> Result<ToolOutput, String> {
+                // The user took a while to answer a confirmation dialog.
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(ToolOutput {
+                    text: "ok".into(),
+                    waited: Duration::from_secs(30),
+                    ..Default::default()
+                })
+            }
+        }
+        let mut model = Script::new(vec![call(&[click()]), say("Done")]);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        assert_eq!(
+            run_loop(&mut model, &mut Slow, start(), deadline, &|| false),
+            Ok("Done".into())
+        );
+    }
+
+    #[test]
+    fn a_stop_after_progress_keeps_the_summary() {
+        let mut model = Script::new(vec![
+            call(&[("create_folder", json!({"path":"Desktop/testing"}))]),
+            call(&[("write_file", json!({"path":"Desktop/testing/old.html","content":"x"}))]),
+        ]);
+        let mut tools = Fake::with(vec![
+            Ok(ToolOutput {
+                text: "ok".into(),
+                ..Default::default()
+            }),
+            Ok(ToolOutput {
+                stop: Some("Action declined. No further steps were performed.".into()),
+                ..Default::default()
+            }),
+        ]);
+        let reply = go(&mut model, &mut tools).unwrap();
+        assert!(reply.starts_with("Action declined"), "{reply}");
+        assert!(reply.contains("create folder"), "{reply}");
     }
 
     #[test]
@@ -1643,6 +1713,9 @@ mod tests {
         let messages = opening_messages(&history, "Context line");
         assert_eq!(messages[0]["role"], "system");
         assert_eq!(messages[1]["content"], "Context line");
+        // The context carries a window title, which any app or web page can set:
+        // it must never sit in a system (instruction) message.
+        assert_eq!(messages[1]["role"], "user");
         assert_eq!(messages.len(), 2 + 8, "only the recent turns are sent");
         assert_eq!(messages.last().unwrap()["content"], "open notepad");
         assert_eq!(messages.last().unwrap()["role"], "user");

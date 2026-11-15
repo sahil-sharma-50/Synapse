@@ -182,7 +182,7 @@ impl Tool {
             Tool::BrowserObserve
                 | Tool::BrowserTabs
                 | Tool::ListWindows
-                | Tool::FindPath { .. }
+                | Tool::FindPath { open: false, .. }
                 | Tool::ReadTextFile { .. }
                 | Tool::Look
                 | Tool::Screenshot
@@ -363,7 +363,7 @@ pub fn review_screen(tool: &Tool, state: &ScreenState) -> Review {
         Tool::Click { .. } => name.is_empty() || guarded(name),
         Tool::SetValue { value, .. } => name.is_empty() || guarded(name) || scripted(value),
         Tool::TypeText { text, .. } => guarded(name) || scripted(text),
-        Tool::Key { key } => key == "enter" && state.focused_name.is_some_and(crate::hybrid::consequential_label),
+        Tool::Key { key } => key == "enter" && state.focused_name.is_some_and(guarded),
         _ => false,
     };
     if confirm {
@@ -509,6 +509,28 @@ mod tests {
         let description = tool["function"]["description"].as_str().unwrap().to_lowercase();
         assert!(description.contains("no direction"), "{description}");
         assert!(description.contains("do not ask"), "{description}");
+    }
+
+    #[test]
+    fn find_path_that_opens_is_an_action() {
+        let find = |open| Tool::FindPath {
+            name: "budget".into(),
+            kind: None,
+            location: None,
+            open,
+        };
+        assert!(find(false).is_read_only());
+        assert!(!find(true).is_read_only(), "opening a match is an action, not a read");
+    }
+
+    #[test]
+    fn keyboard_entry_into_guarded_settings_confirms() {
+        let mut state = screen("Settings", "Settings", None);
+        state.focused_name = Some("Windows Update");
+        let enter = Tool::Key { key: "enter".into() };
+        assert!(matches!(review_screen(&enter, &state), Review::Confirm(_)));
+        state.focused_name = Some("Display");
+        assert_eq!(review_screen(&enter, &state), Review::Allow);
     }
 
     #[test]

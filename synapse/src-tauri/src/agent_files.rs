@@ -5,9 +5,35 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_TEXT_BYTES: usize = 200_000;
 /// Types Windows runs on double-click. Writing one needs the user's confirmation.
-pub const RUNNABLE: [&str; 19] = [
-    "exe", "com", "scr", "msi", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "reg", "lnk",
-    "url", "jar", "py",
+pub const RUNNABLE: [&str; 28] = [
+    "exe",
+    "com",
+    "scr",
+    "msi",
+    "bat",
+    "cmd",
+    "ps1",
+    "psm1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "wsc",
+    "sct",
+    "hta",
+    "reg",
+    "lnk",
+    "url",
+    "pif",
+    "scf",
+    "cpl",
+    "msc",
+    "settingcontent-ms",
+    "jar",
+    "py",
+    "pyw",
 ];
 const OUTSIDE: &str = "I can only create and edit files inside Desktop, Documents and Downloads.";
 
@@ -69,7 +95,10 @@ pub fn resolve(roots: &[PathBuf], input: &str) -> Result<PathBuf, String> {
         return Err(OUTSIDE.into());
     }
     if !parts.iter().all(|part| valid_component(part)) {
-        return Err("That name contains characters Windows does not allow in a file or folder name.".into());
+        return Err(
+            "That name contains characters Windows does not allow. Use a plain file or folder name inside Desktop, Documents and Downloads."
+                .into(),
+        );
     }
     // Canonicalize the deepest ancestor that exists, then re-attach the rest.
     let mut existing = PathBuf::from(format!("{base}\\"));
@@ -77,6 +106,13 @@ pub fn resolve(roots: &[PathBuf], input: &str) -> Result<PathBuf, String> {
     while let Some((next, tail)) = remaining.split_first() {
         let candidate = existing.join(next);
         if !candidate.exists() {
+            // A link whose target is gone reports as missing, yet writing through it would follow it.
+            if candidate.symlink_metadata().is_ok() {
+                return Err(format!(
+                    "{} is a link to a location that no longer exists.",
+                    candidate.display()
+                ));
+            }
             break;
         }
         existing = candidate;
@@ -244,6 +280,37 @@ mod tests {
     }
 
     #[test]
+    fn invalid_names_say_where_files_can_go() {
+        let f = Fixture::new();
+        let error = resolve(&f.roots, "Desktop/a.html:stream").unwrap_err();
+        assert!(error.contains("Desktop, Documents and Downloads"), "{error}");
+    }
+
+    #[test]
+    fn refuses_dangling_links() {
+        let f = Fixture::new();
+        let gone = f.base.join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        let link = f.roots[0].join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&gone)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !made {
+            eprintln!("skipped: could not create a junction");
+            return;
+        }
+        std::fs::remove_dir(&gone).unwrap();
+        assert!(!link.exists(), "the junction now dangles");
+        assert!(resolve(&f.roots, "Desktop/link/x.txt").is_err());
+        assert!(write_file(&f.roots, "Desktop/link/x.txt", "x").is_err());
+        assert!(!gone.exists(), "nothing was created at the link's old target");
+        let _ = std::fs::remove_dir(&link);
+    }
+
+    #[test]
     fn create_folder_is_idempotent_and_nested() {
         let f = Fixture::new();
         let made = create_folder(&f.roots, "Desktop/testing/src").unwrap();
@@ -294,7 +361,20 @@ mod tests {
         assert!(write_review(&page, &created).unwrap().contains("overwritten"));
         created.insert(page.clone());
         assert_eq!(write_review(&page, &created), None);
-        for runnable in ["Desktop/run.bat", "Desktop/app.JS", "Desktop/tool.py"] {
+        for runnable in [
+            "Desktop/run.bat",
+            "Desktop/app.JS",
+            "Desktop/tool.py",
+            "Desktop/a.pif",
+            "Desktop/a.cpl",
+            "Desktop/a.pyw",
+            "Desktop/a.msc",
+            "Desktop/a.scf",
+            "Desktop/a.sct",
+            "Desktop/a.wsc",
+            "Desktop/a.psm1",
+            "Desktop/a.settingcontent-ms",
+        ] {
             let path = resolve(&f.roots, runnable).unwrap();
             assert!(write_review(&path, &created).unwrap().contains("can run"), "{runnable}");
         }
