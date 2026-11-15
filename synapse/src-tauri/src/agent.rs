@@ -51,6 +51,21 @@ Answering
         .into()
 }
 
+/// A runaway guard: no real task needs this many model turns.
+const MAX_TURNS: usize = 40;
+
+/// Once a run has both read web content and read a local file, any step that
+/// can send data out of the PC needs the user's say-so: an injected page must
+/// not be able to have the assistant read a file and smuggle it out in a URL.
+fn outbound_needs_review(saw_web: bool, read_local: bool, tool: &Tool) -> bool {
+    saw_web
+        && read_local
+        && matches!(
+            tool,
+            Tool::BrowserOpen { .. } | Tool::BrowserSearch { .. } | Tool::BrowserFill { .. }
+        )
+}
+
 const SUPERSEDED: &str = "(earlier observation replaced by a newer one)";
 
 /// Keeps only the newest observation of each surface (a web page, a window)
@@ -104,7 +119,8 @@ pub fn run_loop(
     let mut last_error: Option<String> = None;
     let mut last_action: Option<String> = None;
     let mut repeat_warned = false;
-    loop {
+    let mut invalid_turns = 0;
+    for _ in 0..MAX_TURNS {
         if cancelled() {
             return Err("Task stopped".into());
         }
@@ -149,6 +165,17 @@ pub fn run_loop(
             && parsed
                 .iter()
                 .any(|tool| !matches!(tool, Ok(tool) if tool.is_read_only()));
+        if parsed.iter().all(Result::is_err) {
+            invalid_turns += 1;
+            if invalid_turns >= 3 {
+                return Ok(format!(
+                    "I couldn't work out how to do that with the tools I have.{}",
+                    completed(&done)
+                ));
+            }
+        } else {
+            invalid_turns = 0;
+        }
         let mut images = vec![];
         for (index, (call, tool)) in calls.iter().zip(parsed).enumerate() {
             let mut answer = |content: String, surface: Option<&str>| {
@@ -173,7 +200,7 @@ pub fn run_loop(
                 }
             };
             let fingerprint = format!("{tool:?}");
-            if !tool.is_read_only() && last_action.as_deref() == Some(&fingerprint) {
+            if !tool.is_read_only() && !repeatable(&tool) && last_action.as_deref() == Some(&fingerprint) {
                 if repeat_warned {
                     return Ok("That step made no progress, so I stopped. What should I try next?".into());
                 }
@@ -202,8 +229,15 @@ pub fn run_loop(
                     images.extend(output.image);
                 }
                 Err(error) => {
-                    if cancelled() || error == "Task stopped" {
+                    if cancelled() {
                         return Err("Task stopped".into());
+                    }
+                    // The browser bridge reports a timed-out command as stopped, but the user stopped nothing.
+                    if error == "Task stopped" {
+                        return Ok(format!(
+                            "I stopped because the browser stopped responding.{}",
+                            completed(&done)
+                        ));
                     }
                     if last_error.as_deref() == Some(&error) {
                         return Ok(format!("I stopped: {error}{}", completed(&done)));
@@ -219,6 +253,22 @@ pub fn run_loop(
                 {"type":"image_url","image_url":{"url":image}}]}));
         }
     }
+    Ok(format!(
+        "I stopped because this was taking too many steps. Tell me what you would like to try next.{}",
+        completed(&done)
+    ))
+}
+
+/// Steps that are normally repeated on purpose (scroll again, Tab again, Back again).
+fn repeatable(tool: &Tool) -> bool {
+    matches!(
+        tool,
+        Tool::Scroll { .. }
+            | Tool::Key { .. }
+            | Tool::BrowserScroll { .. }
+            | Tool::BrowserNavigate { .. }
+            | Tool::BrowserKey { .. }
+    )
 }
 
 const MAX_OUTPUT_TOKENS: u64 = 4000;
@@ -432,6 +482,10 @@ struct AppToolbox<'a> {
     browser_started: bool,
     /// A desktop, file or settings action ran, so a later bare "scroll down" is no longer about Chrome.
     acted_elsewhere: bool,
+    /// Web page text was read in this run (it may carry injected instructions).
+    saw_web: bool,
+    /// A local file was read in this run.
+    read_local: bool,
     /// The window the last screenshot showed; click_point is only valid there.
     screenshot_of: Option<u32>,
     log_id: String,
@@ -466,6 +520,8 @@ impl<'a> AppToolbox<'a> {
             created: Default::default(),
             browser_started: false,
             acted_elsewhere: false,
+            saw_web: false,
+            read_local: false,
             screenshot_of: None,
             log_id,
             db: crate::storage::open(&crate::storage::app_path(app)?)?,
@@ -512,6 +568,10 @@ impl<'a> AppToolbox<'a> {
     // ---- Browser ----------------------------------------------------------
 
     fn browser_ready(&mut self, tool: &Tool) -> Result<(), String> {
+        if !self.bridge.connected() {
+            // A dropped connection ended the companion task; a reconnect needs a fresh begin_task.
+            self.browser_started = false;
+        }
         let enabled = crate::settings::load(&crate::settings_path(self.app)?)
             .ai
             .browser_control;
@@ -595,6 +655,19 @@ impl<'a> AppToolbox<'a> {
 
     fn browser(&mut self, tool: &Tool) -> Result<ToolOutput, String> {
         self.browser_ready(tool)?;
+        if outbound_needs_review(self.saw_web, self.read_local, tool) {
+            let detail = match tool {
+                Tool::BrowserOpen { url, .. } => format!("Open {url}"),
+                Tool::BrowserSearch { query, engine } => format!("Search {engine} for {query}"),
+                _ => "Type into a web page".into(),
+            };
+            if !self.confirm(&format!(
+                "{detail}
+This task has read a web page and one of your files, so sending data to a website needs your OK."
+            ))? {
+                return declined();
+            }
+        }
         match tool {
             Tool::BrowserObserve => {
                 let observed = match self.browser_command("observe", json!({}), None) {
@@ -603,6 +676,7 @@ impl<'a> AppToolbox<'a> {
                     }
                     other => other?,
                 };
+                self.saw_web = true;
                 Ok(ToolOutput {
                     text: observed.to_string(),
                     surface: Some("browser"),
@@ -997,7 +1071,11 @@ impl Toolbox for AppToolbox<'_> {
                 })
             }
             Tool::WriteFile { path, content } => self.write_file(path, content),
-            Tool::ReadTextFile { path } => text(crate::agent_files::read_text_file(&self.roots, path)?),
+            Tool::ReadTextFile { path } => {
+                let content = crate::agent_files::read_text_file(&self.roots, path)?;
+                self.read_local = true;
+                text(content)
+            }
             Tool::OpenSettings { page } => self.open_settings(page),
             Tool::SetTextSize { percent, delta } => self.set_text_size(*percent, *delta),
             Tool::Ask { message } => Ok(ToolOutput {
@@ -1271,6 +1349,77 @@ mod tests {
         let mut tools = Fake::default();
         assert_eq!(go(&mut model, &mut tools), Ok("Done".into()));
         assert_eq!(tools.calls.len(), 3);
+    }
+
+    #[test]
+    fn repeatable_tools_may_repeat() {
+        let scroll = || call(&[("scroll", json!({"amount":3}))]);
+        let tab = || call(&[("key", json!({"key":"tab"}))]);
+        let mut model = Script::new(vec![scroll(), scroll(), scroll(), tab(), tab(), say("Done")]);
+        let mut tools = Fake::default();
+        assert_eq!(go(&mut model, &mut tools), Ok("Done".into()));
+        assert_eq!(tools.calls.len(), 5);
+    }
+
+    #[test]
+    fn invalid_calls_stop_after_three_turns() {
+        let bad = || call(&[("run_shell", json!({}))]);
+        let mut model = Script::new(vec![bad(), bad(), bad()]);
+        let mut tools = Fake::default();
+        let reply = go(&mut model, &mut tools).unwrap();
+        assert!(reply.contains("couldn't work out"), "{reply}");
+        assert!(tools.calls.is_empty());
+    }
+
+    #[test]
+    fn step_cap_ends_a_runaway_task() {
+        let turns: Vec<_> = (0..MAX_TURNS + 5).map(|_| call(&[("look", json!({}))])).collect();
+        let mut model = Script::new(turns);
+        let mut tools = Fake::default();
+        let reply = go(&mut model, &mut tools).unwrap();
+        assert!(reply.contains("too many steps"), "{reply}");
+        assert_eq!(tools.calls.len(), MAX_TURNS);
+    }
+
+    #[test]
+    fn browser_timeout_is_reported_not_treated_as_cancel() {
+        let mut model = Script::new(vec![
+            call(&[("write_file", json!({"path":"Desktop/a.txt","content":"x"}))]),
+            call(&[("browser_observe", json!({}))]),
+        ]);
+        let mut tools = Fake::with(vec![
+            Ok(ToolOutput {
+                text: "ok".into(),
+                ..Default::default()
+            }),
+            Err("Task stopped".into()),
+        ]);
+        let reply = go(&mut model, &mut tools).expect("not a user cancellation");
+        assert!(reply.contains("stopped responding"), "{reply}");
+        assert!(reply.contains("write file"), "{reply}");
+    }
+
+    #[test]
+    fn web_content_plus_local_file_gates_outbound_browser_steps() {
+        let search = Tool::BrowserSearch {
+            query: "contents".into(),
+            engine: "google".into(),
+        };
+        let open = Tool::BrowserOpen {
+            url: "https://example.com/?d=x".into(),
+            new_tab: false,
+        };
+        let fill = Tool::BrowserFill {
+            element: "1:0".into(),
+            snapshot: 1,
+            text: "x".into(),
+        };
+        for tool in [&search, &open, &fill] {
+            assert!(outbound_needs_review(true, true, tool), "{tool:?}");
+            assert!(!outbound_needs_review(true, false, tool), "web alone is routine");
+            assert!(!outbound_needs_review(false, true, tool), "a file alone is routine");
+        }
+        assert!(!outbound_needs_review(true, true, &Tool::BrowserScroll { amount: 3 }));
     }
 
     #[test]

@@ -342,17 +342,27 @@ pub fn review_screen(tool: &Tool, state: &ScreenState) -> Review {
             _ => Review::Confirm(sentence),
         };
     }
+    // File Explorer's address bar and the Run dialog (also hosted by explorer)
+    // execute whatever is typed into them, so entering text there is never routine.
+    if state.app.eq_ignore_ascii_case("explorer")
+        && matches!(tool, Tool::TypeText { .. } | Tool::SetValue { .. } | Tool::Key { .. })
+        && !matches!(tool, Tool::Key { key } if key != "enter")
+    {
+        return Review::Confirm(sentence);
+    }
     let guarded = |label: &str| {
         let lower = label.to_lowercase();
         crate::hybrid::consequential_label(label) || SETTINGS_GUARDED.iter().any(|section| lower.contains(section))
     };
+    let scripted = |text: &str| {
+        let text = text.to_lowercase();
+        text.contains("javascript:") || text.contains("data:")
+    };
     let confirm = match tool {
         Tool::ClickPoint { .. } => true,
-        Tool::Click { .. } | Tool::SetValue { .. } => name.is_empty() || guarded(name),
-        Tool::TypeText { text, .. } => {
-            let text = text.to_lowercase();
-            guarded(name) || text.contains("javascript:") || text.contains("data:")
-        }
+        Tool::Click { .. } => name.is_empty() || guarded(name),
+        Tool::SetValue { value, .. } => name.is_empty() || guarded(name) || scripted(value),
+        Tool::TypeText { text, .. } => guarded(name) || scripted(text),
         Tool::Key { key } => key == "enter" && state.focused_name.is_some_and(crate::hybrid::consequential_label),
         _ => false,
     };
@@ -554,6 +564,44 @@ mod tests {
             review_screen(&click, &screen("Settings", "Settings", Some("Apply"))),
             Review::Allow
         );
+    }
+
+    #[test]
+    fn explorer_and_run_dialog_typing_confirms() {
+        // File Explorer's address bar and the Run box both execute what is typed.
+        let typing = Tool::TypeText {
+            element: 0,
+            text: "cmd /c whoami".into(),
+        };
+        let enter = Tool::Key { key: "enter".into() };
+        let address = screen("explorer", "Downloads", Some("Address: Downloads"));
+        assert!(matches!(review_screen(&typing, &address), Review::Confirm(_)));
+        assert!(matches!(review_screen(&enter, &address), Review::Confirm(_)));
+        let run = screen("explorer", "Run", Some("Open:"));
+        assert!(matches!(review_screen(&typing, &run), Review::Confirm(_)));
+        let set = Tool::SetValue {
+            element: 0,
+            value: "powershell".into(),
+        };
+        assert!(matches!(review_screen(&set, &run), Review::Confirm(_)));
+        // Browsing folders stays routine.
+        assert_eq!(
+            review_screen(
+                &Tool::Click { element: 0 },
+                &screen("explorer", "Downloads", Some("Documents"))
+            ),
+            Review::Allow
+        );
+        assert_eq!(review_screen(&Tool::Scroll { amount: 3 }, &address), Review::Allow);
+        // Setting a field's value is checked for script URLs like typing is.
+        let script = Tool::SetValue {
+            element: 0,
+            value: "javascript:alert(1)".into(),
+        };
+        assert!(matches!(
+            review_screen(&script, &screen("Notepad", "Notepad", Some("Find"))),
+            Review::Confirm(_)
+        ));
     }
 
     #[test]
